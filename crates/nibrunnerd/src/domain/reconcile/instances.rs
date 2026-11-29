@@ -18,7 +18,7 @@ use crate::domain::metrics::health::Failure;
 use crate::domain::metrics::resources::Operation;
 use crate::domain::metrics::sleep_wake::SleepOutcome;
 use crate::domain::reconcile::plan::{InstancePlan, ReconcilePlan};
-use crate::domain::report::instance_record::{InstanceRecord, RecordFields};
+use crate::domain::report::instance_record::{InstanceRecord, RecordFields, MAX_KVM_ENTRY_RETRIES};
 use crate::host::Host;
 use crate::ports::{BootRequest, SuspendRequest, VmError, WakeFailure, WakeOutcome, WakeRefusal};
 
@@ -368,6 +368,9 @@ pub async fn wait_for_room(host: &Host, desired: &DesiredInstance, shortfall_mib
         host.state.record(&desired.app_id).await.unwrap_or_else(|| {
             InstanceRecord::new(fields.clone(), InstanceState::Pending, initial_tracker())
         });
+    if waiting.deployment_id == desired.deployment_id && waiting.exhausted_kvm_retries() {
+        return;
+    }
     waiting.adopt(fields);
     waiting.state = InstanceState::Pending;
     waiting.stop_requested = false;
@@ -390,8 +393,6 @@ enum BootOutcome {
     StartBusy,
     NotStarted,
 }
-
-const MAX_KVM_ENTRY_RETRIES: u8 = 3;
 
 fn record_kvm_entry_failure(record: &mut InstanceRecord) {
     record.started_at = None;
@@ -427,7 +428,7 @@ pub async fn start_instance(host: &Host, desired: &DesiredInstance) {
         // The status pass records each KVM exit once before a replacement can erase its console.
         if status.active
             || (status.kvm_entry_failure && record.started_at.is_some())
-            || (record.state == InstanceState::Failed && record.kvm_entry_retries >= MAX_KVM_ENTRY_RETRIES)
+            || record.exhausted_kvm_retries()
         {
             return;
         }
@@ -1468,6 +1469,13 @@ mod tests {
         assert_eq!(to_reported_instance(&record).state, InstanceState::Failed);
         assert!(record.message.unwrap().as_str().contains("KVM_EXIT_FAIL_ENTRY"));
         let calls = host.vms.calls();
+        wait_for_room(&host, &app, 128).await;
+        assert!(host
+            .state
+            .record(&app_id())
+            .await
+            .unwrap()
+            .exhausted_kvm_retries());
         start_instance(&host, &app).await;
         assert_eq!(host.vms.calls(), calls);
     }

@@ -155,7 +155,16 @@ impl AppWaker {
                 reason: "the isolation ruleset is not applied".into(),
             });
         }
-        if wanted.desired_state == DesiredInstanceState::Running {
+        if wanted.desired_state == DesiredInstanceState::Running
+            || self.host.state.record(app_id).await.is_some_and(|record| {
+                record.deployment_id == wanted.deployment_id
+                    && record.kvm_entry_retries > 0
+                    && matches!(
+                        record.state,
+                        InstanceState::Pending | InstanceState::Starting | InstanceState::Failed
+                    )
+            })
+        {
             drop(transition);
             return self.hold(app_id, &wanted).await;
         }
@@ -1252,6 +1261,38 @@ mod tests {
                 .contains("nibrunner_wake_requests_coalesced_total 9\n"),
             "one request led the hold and the rest joined it"
         );
+    }
+
+    #[tokio::test]
+    async fn an_on_request_wake_waits_for_kvm_recovery_without_booting_another_guest() {
+        let host = test_host().await;
+        host.state.modify(|snapshot| snapshot.isolated = true).await;
+        host.cache.lock().await.accept(desired_state(|state| {
+            state.instances.push(desired_instance(|app| {
+                app.desired_state = DesiredInstanceState::OnRequest
+            }));
+        }));
+        host.state
+            .put_record(instance_record(|record| {
+                record.on_request = true;
+                record.state = InstanceState::Pending;
+                record.kvm_entry_retries = 1;
+            }))
+            .await;
+        let waker = AppWaker::new(host.arc().clone());
+        let app = app_id();
+        let mut request = std::pin::pin!(waker.wake(&app));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut request)
+            .await
+            .is_err());
+        let port = free_port().await;
+        guest_answers_on(port).await;
+        host.state.put_record(booted(port, 0)).await;
+        tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(host.vms.calls().is_empty());
     }
 
     #[tokio::test]

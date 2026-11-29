@@ -95,11 +95,14 @@ pub struct RecordFields {
     pub on_request: bool,
 }
 
+pub(crate) const MAX_KVM_ENTRY_RETRIES: u8 = 3;
+
 impl InstanceRecord {
     pub fn has_same_start(&self, observed: &Self) -> bool {
         self.deployment_id == observed.deployment_id
             && self.started_at == observed.started_at
             && self.start_attempts == observed.start_attempts
+            && self.kvm_entry_retries == observed.kvm_entry_retries
     }
     pub fn new(fields: RecordFields, state: InstanceState, health: HealthTracker) -> Self {
         Self {
@@ -154,7 +157,11 @@ impl InstanceRecord {
         self.on_request = fields.on_request;
     }
 
-    pub fn pending_kvm_retry(&self) -> bool {
+    pub(crate) fn exhausted_kvm_retries(&self) -> bool {
+        self.state == InstanceState::Failed && self.kvm_entry_retries >= MAX_KVM_ENTRY_RETRIES
+    }
+
+    pub(crate) fn pending_kvm_retry(&self) -> bool {
         self.state == InstanceState::Pending && self.kvm_entry_retries > 0
     }
 
