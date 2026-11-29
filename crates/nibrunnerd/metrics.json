@@ -428,6 +428,12 @@
     "name": "nibrunner_app_last_converge_seconds"
   },
   {
+    "help": "Firecracker KVM_EXIT_FAIL_ENTRY failures observed by this host during boot, snapshot restore, or execution.",
+    "kind": "counter",
+    "labels": [],
+    "name": "nibrunner_vm_kvm_entry_failures_total"
+  },
+  {
     "help": "A health probe, by what it found. One that found nothing ran out the check's timeout.",
     "kind": "histogram",
     "labels": [

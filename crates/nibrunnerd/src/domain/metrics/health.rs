@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -67,6 +68,7 @@ fn position<T: PartialEq>(of: &[T], value: &T) -> usize {
 /// failed and where, every time one that had been well stopped answering.
 #[derive(Debug)]
 pub struct HealthMetrics {
+    kvm_entry_failures: AtomicU64,
     probe_healthy: Histogram,
     probe_unhealthy: Histogram,
     apps: Mutex<BTreeMap<AppId, AppHealth>>,
@@ -75,6 +77,7 @@ pub struct HealthMetrics {
 impl Default for HealthMetrics {
     fn default() -> Self {
         Self {
+            kvm_entry_failures: AtomicU64::new(0),
             probe_healthy: Histogram::over(&PROBE_BOUNDS_SECONDS),
             probe_unhealthy: Histogram::over(&PROBE_BOUNDS_SECONDS),
             apps: Mutex::new(BTreeMap::new()),
@@ -107,6 +110,10 @@ impl HealthMetrics {
         self.app(app_id, |app| app.failures[position(&FAILURES, &failure)] += 1);
     }
 
+    pub(crate) fn kvm_entry_failed(&self) {
+        self.kvm_entry_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn went_unhealthy(&self, app_id: &AppId) {
         self.app(app_id, |app| app.went_unhealthy += 1);
     }
@@ -127,6 +134,13 @@ impl HealthMetrics {
             .unwrap_or_default()
     }
 }
+
+static VM_KVM_ENTRY_FAILURES_TOTAL: Metric = Metric {
+    name: "nibrunner_vm_kvm_entry_failures_total",
+    help: "Firecracker KVM_EXIT_FAIL_ENTRY failures observed by this host during boot, snapshot restore, or execution.",
+    kind: Kind::Counter,
+    labels: &[],
+};
 
 static HEALTH_PROBE_SECONDS: Metric = Metric {
     name: "nibrunner_health_probe_seconds",
@@ -171,6 +185,7 @@ static APP_START_ATTEMPTS: Metric = Metric {
 };
 
 pub(super) static DECLARED: &[&Metric] = &[
+    &VM_KVM_ENTRY_FAILURES_TOTAL,
     &HEALTH_PROBE_SECONDS,
     &APP_HEALTH_PROBES_TOTAL,
     &APP_FAILURES_TOTAL,
@@ -185,6 +200,13 @@ pub(super) fn render(
     metrics: &HealthMetrics,
     snapshot: &HostSnapshot,
 ) {
+    page.declare(&VM_KVM_ENTRY_FAILURES_TOTAL);
+    page.value(
+        &VM_KVM_ENTRY_FAILURES_TOTAL,
+        &[],
+        metrics.kvm_entry_failures.load(Ordering::Relaxed),
+    );
+
     page.declare(&HEALTH_PROBE_SECONDS);
     page.histogram(
         &HEALTH_PROBE_SECONDS,

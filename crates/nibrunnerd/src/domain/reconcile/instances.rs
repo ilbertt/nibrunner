@@ -14,7 +14,7 @@ use crate::domain::health::{
     evaluate_instance_state, initial_tracker, next_probe_delay_ms, HealthTracker, LifecycleInputs,
 };
 use crate::domain::metrics::converge;
-use crate::domain::metrics::health::Failure;
+use crate::domain::metrics::health::{Failure, HealthMetrics};
 use crate::domain::metrics::resources::Operation;
 use crate::domain::metrics::sleep_wake::SleepOutcome;
 use crate::domain::reconcile::plan::{InstancePlan, ReconcilePlan};
@@ -394,7 +394,8 @@ enum BootOutcome {
     NotStarted,
 }
 
-fn record_kvm_entry_failure(record: &mut InstanceRecord) {
+fn record_kvm_entry_failure(record: &mut InstanceRecord, metrics: &HealthMetrics) {
+    metrics.kvm_entry_failed();
     record.started_at = None;
     record.health = initial_tracker();
     let cause = StateMessage::new(VmError::KvmEntryFailure.message());
@@ -585,7 +586,9 @@ async fn boot_instance(host: &Host, desired: &DesiredInstance, reason: BootReaso
                 .await;
             if matches!(boot, Err(VmError::KvmEntryFailure)) {
                 host.state
-                    .update_record(&desired.app_id, record_kvm_entry_failure)
+                    .update_record(&desired.app_id, |record| {
+                        record_kvm_entry_failure(record, &host.metrics.health)
+                    })
                     .await;
                 return BootOutcome::NotStarted;
             }
@@ -726,7 +729,7 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
             host.state
                 .update_record(&desired.app_id, |record| {
                     record.stop_requested = false;
-                    record_kvm_entry_failure(record);
+                    record_kvm_entry_failure(record, &host.metrics.health);
                 })
                 .await;
             Err(would_not_start(VmError::KvmEntryFailure.message()))
@@ -905,7 +908,7 @@ async fn settle(
         host.state
             .update_record(&record.app_id, |latest| {
                 if latest.has_same_start(&record) && latest.desired_running && !latest.stop_requested {
-                    record_kvm_entry_failure(latest);
+                    record_kvm_entry_failure(latest, &host.metrics.health);
                 }
             })
             .await;
@@ -1405,6 +1408,11 @@ mod tests {
         assert_eq!(host.state.record(&app_id()).await.unwrap().start_attempts, window);
     }
 
+    async fn assert_kvm_entry_failures(host: &TestHost, failures: u8) {
+        let expected = format!("nibrunner_vm_kvm_entry_failures_total {failures}");
+        assert!(metrics_page(host).await.lines().any(|line| line == expected));
+    }
+
     #[tokio::test]
     async fn kvm_entry_failures_are_reported_as_pending_until_the_host_retries_are_spent() {
         use crate::domain::reconcile::{observe, plan::plan_reconcile};
@@ -1436,12 +1444,14 @@ mod tests {
         start_instance(&host, &app).await;
         assert!(host.vms.calls().is_empty());
 
+        assert_kvm_entry_failures(&host, 0).await;
         for retry in 1..=MAX_KVM_ENTRY_RETRIES {
             refresh_states(host.arc()).await;
             refresh_states(host.arc()).await;
             let record = host.state.record(&app_id()).await.unwrap();
             assert_eq!(to_reported_instance(&record).state, InstanceState::Pending);
             assert_eq!(record.kvm_entry_retries, retry);
+            assert_kvm_entry_failures(&host, retry).await;
             assert_eq!(record.start_attempts, window);
             let observed = observe(&host, &doc).await;
             assert!(matches!(
@@ -1468,6 +1478,7 @@ mod tests {
         let record = host.state.record(&app_id()).await.unwrap();
         assert_eq!(to_reported_instance(&record).state, InstanceState::Failed);
         assert!(record.message.unwrap().as_str().contains("KVM_EXIT_FAIL_ENTRY"));
+        assert_kvm_entry_failures(&host, MAX_KVM_ENTRY_RETRIES + 1).await;
         let calls = host.vms.calls();
         wait_for_room(&host, &app, 128).await;
         assert!(host
@@ -1496,6 +1507,7 @@ mod tests {
         assert!(resume_instance(&host, &app).await.is_err());
         refresh_states(host.arc()).await;
         assert!(host.state.record(&app_id()).await.unwrap().pending_kvm_retry());
+        assert_kvm_entry_failures(&host, 1).await;
         start_instance(&host, &app).await;
         assert_eq!(
             host.vms.calls(),
@@ -1517,6 +1529,7 @@ mod tests {
         let pending = host.state.record(&app_id()).await.unwrap();
         assert!(pending.pending_kvm_retry());
         assert_eq!(pending.kvm_entry_retries, 1);
+        assert_kvm_entry_failures(&host, 1).await;
 
         host.vms.boot_error(None);
         start_instance(&host, &desired).await;
