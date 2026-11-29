@@ -41,6 +41,7 @@ pub async fn observe(host: &Host, desired: &HostDesiredState) -> ObservedState {
                     deployment_id: record.map(|record| record.deployment_id.clone()),
                     present: status.loaded || record.is_some(),
                     running: status.active,
+                    pending_kvm_retry: record.is_some_and(|record| record.pending_kvm_retry()),
                     exited: !status.active
                         && status.started_this_boot
                         && record.is_some_and(|record| record.started_at.is_some() && !record.stop_requested),
@@ -359,6 +360,7 @@ mod tests {
             active: true,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: None,
         }
     }
@@ -394,6 +396,7 @@ mod tests {
             active: false,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: Some(VmExit::Code(0)),
         }
     }
@@ -404,6 +407,7 @@ mod tests {
             active: false,
             failed: true,
             started_this_boot: false,
+            kvm_entry_failure: false,
             exit: None,
         }
     }

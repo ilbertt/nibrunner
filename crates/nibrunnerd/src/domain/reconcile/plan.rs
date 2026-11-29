@@ -13,6 +13,7 @@ pub struct ObservedInstance {
     pub present: bool,
     pub running: bool,
     pub exited: bool,
+    pub pending_kvm_retry: bool,
     /// Whether the record is down from a start this host refused before spending an attempt on
     /// it: its volume could not be made ready, its document asked for what this host cannot
     /// give, or the host had no memory left for it. Nothing has been served under it, so it is
@@ -231,7 +232,7 @@ fn plan_instance(
                     app_id: wanted.app_id.clone(),
                 }
             }
-        } else if current.refused {
+        } else if current.refused || current.pending_kvm_retry {
             InstancePlan::Start {
                 desired: wanted.clone(),
             }

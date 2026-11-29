@@ -106,6 +106,16 @@ impl VmManager {
 
     fn startup_failure(&self, app_id: &AppId, error: super::startup::InitializationError) -> VmError {
         let status = self.processes.status(app_id);
+        let vmm_log = self
+            .processes
+            .read_record(app_id)
+            .and_then(|record| self.processes.vmm_log_tail(&record).ok());
+        if vmm_log
+            .as_deref()
+            .is_some_and(|log| super::process::has_kvm_entry_failure(log, app_id))
+        {
+            return VmError::KvmEntryFailure;
+        }
         let process = status
             .exit
             .map(|exit| exit.describe())
@@ -116,7 +126,10 @@ impl VmManager {
             .unwrap_or_else(|error| format!("could not read the console: {error}"));
         let summary = protocol::StateMessage::new(format!("{error}; VMM {process}"));
         VmError::Boot {
-            detail: format!("{summary}; console tail:\n{console}"),
+            detail: format!(
+                "{summary}; VMM log:\n{}\nconsole tail:\n{console}",
+                vmm_log.as_deref().unwrap_or("unavailable")
+            ),
             summary,
         }
     }
@@ -765,9 +778,9 @@ impl Vmm for VmManager {
         let spawned_at = Instant::now();
         let outcome = match started {
             Err(error) => Err(error),
-            Ok(_) => {
+            Ok(record) => {
                 let api = self.api(&request.app_id);
-                match api.load_snapshot(&state_path, &memory_path).await {
+                let restored = match api.load_snapshot(&state_path, &memory_path).await {
                     Err(error) => Err(VmError::SnapshotUnusable {
                         reason: error.message(),
                     }),
@@ -777,6 +790,11 @@ impl Vmm for VmManager {
                             .await
                             .map(|timings| (loaded_at, timings))
                     }
+                };
+                if restored.is_err() && self.processes.kvm_entry_failure(&record) {
+                    Err(VmError::KvmEntryFailure)
+                } else {
+                    restored
                 }
             }
         };

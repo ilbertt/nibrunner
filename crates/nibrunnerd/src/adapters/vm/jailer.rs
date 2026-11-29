@@ -128,6 +128,10 @@ impl Jailer {
                 std::fs::remove_dir_all(&root)?;
             }
             make_directory(&root, PRIVATE_MODE)?;
+            let log = root.join(super::process::VMM_LOG_FILENAME);
+            std::fs::File::create_new(&log)?;
+            set_mode(&log, 0o600)?;
+            own(&log, uid, gid)?;
             let assets = root.join("assets");
             make_directory(&assets, PRIVATE_MODE)?;
             let mut mounts = Vec::new();

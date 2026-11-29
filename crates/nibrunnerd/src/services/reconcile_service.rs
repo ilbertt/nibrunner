@@ -56,6 +56,7 @@ mod tests {
             active: false,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: Some(VmExit::Code(0)),
         }
     }

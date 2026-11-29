@@ -322,23 +322,16 @@ pub async fn sleep_instance(host: &Host, desired: &DesiredInstance) {
         return;
     };
     let fields = record_fields(desired, &slot);
-    let existing = host.state.record(&desired.app_id).await;
-    match existing {
-        Some(mut record) => {
-            record.adopt(fields);
-            host.state.put_record(record).await;
+    host.state.modify(|snapshot| {
+        use std::collections::btree_map::Entry;
+        match snapshot.records.entry(desired.app_id.clone()) {
+            Entry::Occupied(mut entry) => entry.get_mut().adopt(fields),
+            Entry::Vacant(entry) => {
+                entry.insert(InstanceRecord::new(fields, InstanceState::Idle, initial_tracker()));
+                tracing::info!(app_id = %desired.app_id, host_port = %slot.host_port, "app is waiting to be asked for");
+            }
         }
-        None => {
-            host.state
-                .put_record(InstanceRecord::new(
-                    fields,
-                    InstanceState::Idle,
-                    initial_tracker(),
-                ))
-                .await;
-            tracing::info!(app_id = %desired.app_id, host_port = %slot.host_port, "app is waiting to be asked for");
-        }
-    }
+    }).await;
 }
 
 /// A stop leaves a record behind, and it is the record that keeps the app's hostnames answering
@@ -398,22 +391,48 @@ enum BootOutcome {
     NotStarted,
 }
 
+const MAX_KVM_ENTRY_RETRIES: u8 = 3;
+
+fn record_kvm_entry_failure(record: &mut InstanceRecord) {
+    record.started_at = None;
+    record.health = initial_tracker();
+    let cause = StateMessage::new(VmError::KvmEntryFailure.message());
+    record.last_start_failure = Some(cause.clone());
+    if record.kvm_entry_retries < MAX_KVM_ENTRY_RETRIES {
+        record.kvm_entry_retries += 1;
+        record.state = InstanceState::Pending;
+        record.message = Some(StateMessage::new(format!(
+            "{cause}; retry {}/{}",
+            record.kvm_entry_retries, MAX_KVM_ENTRY_RETRIES
+        )));
+    } else {
+        record.state = InstanceState::Failed;
+        record.message = Some(StateMessage::new(format!(
+            "{cause}; exhausted {MAX_KVM_ENTRY_RETRIES} host retries"
+        )));
+    }
+    tracing::warn!(app_id = %record.app_id, retries = record.kvm_entry_retries, state = record.state.as_str(), "Firecracker VM entry failed");
+}
+
 pub async fn start_instance(host: &Host, desired: &DesiredInstance) {
     let _transition = host.state.transition(&desired.app_id).await;
     let statuses = host.vms.statuses(std::slice::from_ref(&desired.app_id)).await;
-    if statuses.get(&desired.app_id).is_some_and(|status| status.active)
-        && host
-            .state
-            .record(&desired.app_id)
-            .await
-            .is_some_and(|record| record.deployment_id == desired.deployment_id)
-    {
-        return;
+    let status = statuses.get(&desired.app_id).copied().unwrap_or(UNKNOWN_VM);
+    let record = host
+        .state
+        .record(&desired.app_id)
+        .await
+        .filter(|record| record.deployment_id == desired.deployment_id);
+    if let Some(record) = &record {
+        // The status pass records each KVM exit once before a replacement can erase its console.
+        if status.active
+            || (status.kvm_entry_failure && record.started_at.is_some())
+            || (record.state == InstanceState::Failed && record.kvm_entry_retries >= MAX_KVM_ENTRY_RETRIES)
+        {
+            return;
+        }
     }
-    let reason = if statuses
-        .get(&desired.app_id)
-        .is_some_and(|status| status.host_failure())
-    {
+    let reason = if record.is_some_and(|record| record.pending_kvm_retry()) || status.host_failure() {
         BootReason::HostRecovery
     } else {
         BootReason::AppStart
@@ -563,6 +582,12 @@ async fn boot_instance(host: &Host, desired: &DesiredInstance, reason: BootReaso
                     payload,
                 })
                 .await;
+            if matches!(boot, Err(VmError::KvmEntryFailure)) {
+                host.state
+                    .update_record(&desired.app_id, record_kvm_entry_failure)
+                    .await;
+                return BootOutcome::NotStarted;
+            }
             if matches!(boot, Err(VmError::StartBusy)) {
                 host.state
                     .update_record(&desired.app_id, |record| {
@@ -696,6 +721,15 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
             host.state.probe_at_once(&desired.app_id).await;
             Ok(WakeOutcome::Restored)
         }
+        Err(VmError::KvmEntryFailure) => {
+            host.state
+                .update_record(&desired.app_id, |record| {
+                    record.stop_requested = false;
+                    record_kvm_entry_failure(record);
+                })
+                .await;
+            Err(would_not_start(VmError::KvmEntryFailure.message()))
+        }
         Err(VmError::SnapshotUnusable { reason }) => {
             tracing::info!(app_id = %desired.app_id, reason, "nothing to wake this app from; booting it instead");
             if boot_instance(host, desired, BootReason::HostRecovery).await == BootOutcome::StartBusy {
@@ -801,7 +835,10 @@ async fn settle(
     now_ms: i64,
 ) {
     // A live VMM can precede guest networking; an early TCP connect can wait for a SYN retransmission.
-    let health = if status.active && due && !host.state.has_guest_start(&record.app_id) {
+    if host.state.has_guest_start(&record.app_id) {
+        return;
+    }
+    let health = if status.active && due {
         let probed = std::time::Instant::now();
         let outcome = if !asks_the_port(&record.health, &record.health_check) {
             // A boot-completed tenant found listening is asked nothing more: that its microVM is
@@ -857,6 +894,24 @@ async fn settle(
         current: record.state,
     });
 
+    if state == InstanceState::Failed
+        && status.kvm_entry_failure
+        && record.started_at.is_some()
+        && record.desired_running
+        && !record.stop_requested
+        && !snapshotting
+    {
+        host.state
+            .update_record(&record.app_id, |latest| {
+                if latest.has_same_start(&record) && latest.desired_running && !latest.stop_requested {
+                    record_kvm_entry_failure(latest);
+                }
+            })
+            .await;
+        host.state.signal_report();
+        return;
+    }
+
     if state == record.state {
         // An instance that stays unhealthy keeps its sentence current — the count grows and how
         // the probes fail can change — but only a probe changes it, and the status loop passes
@@ -899,6 +954,9 @@ async fn settle(
             let first_ready = state == InstanceState::Running && !latest.health.ever_healthy;
             latest.health = health;
             latest.state = state;
+            if state == InstanceState::Running {
+                latest.kvm_entry_retries = 0;
+            }
             if exited && record.started_at.is_some() {
                 latest.last_start_failure = Some(StateMessage::new(status.exit.map_or_else(
                     || "the guest stopped before it could stay healthy".into(),
@@ -1040,6 +1098,7 @@ mod tests {
             active: true,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: None,
         });
         drop(transition);
@@ -1302,6 +1361,7 @@ mod tests {
             failed: false,
             loaded: true,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: Some(VmExit::Code(0)),
         });
         refresh_states(host.arc()).await;
@@ -1345,6 +1405,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kvm_entry_failures_are_reported_as_pending_until_the_host_retries_are_spent() {
+        use crate::domain::reconcile::{observe, plan::plan_reconcile};
+        use crate::domain::report::build_report::to_reported_instance;
+
+        let host = test_host().await;
+        let mut app = on_request();
+        app.config.restart_policy.max_restarts = 0;
+        let doc = desired_state(|d| {
+            d.instances.push(app.clone());
+            d.volumes.push(desired_volume(|_| {}));
+        });
+        host.volumes.provision(&doc.volumes[0]).await.unwrap();
+        let window = spent_window();
+        host.state
+            .put_record(instance_record(|record| {
+                record.on_request = true;
+                record.started_at = Some(now_timestamp());
+                record.start_attempts = window;
+            }))
+            .await;
+        host.vms.set_status(VmStatus {
+            loaded: true,
+            started_this_boot: true,
+            kvm_entry_failure: true,
+            exit: Some(VmExit::Code(0)),
+            ..UNKNOWN_VM
+        });
+        start_instance(&host, &app).await;
+        assert!(host.vms.calls().is_empty());
+
+        for retry in 1..=MAX_KVM_ENTRY_RETRIES {
+            refresh_states(host.arc()).await;
+            refresh_states(host.arc()).await;
+            let record = host.state.record(&app_id()).await.unwrap();
+            assert_eq!(to_reported_instance(&record).state, InstanceState::Pending);
+            assert_eq!(record.kvm_entry_retries, retry);
+            assert_eq!(record.start_attempts, window);
+            let observed = observe(&host, &doc).await;
+            assert!(matches!(
+                plan_reconcile(&doc, &observed).instances.as_slice(),
+                [InstancePlan::Start { .. }]
+            ));
+            if retry == 1 {
+                host.vms.boot_error(Some(VmError::StartBusy));
+                start_instance(&host, &app).await;
+                refresh_states(host.arc()).await;
+                assert_eq!(
+                    host.state.record(&app_id()).await.unwrap().kvm_entry_retries,
+                    retry
+                );
+                host.vms.boot_error(None);
+            }
+            start_instance(&host, &app).await;
+            assert_eq!(
+                host.state.record(&app_id()).await.unwrap().state,
+                InstanceState::Starting
+            );
+        }
+        refresh_states(host.arc()).await;
+        let record = host.state.record(&app_id()).await.unwrap();
+        assert_eq!(to_reported_instance(&record).state, InstanceState::Failed);
+        assert!(record.message.unwrap().as_str().contains("KVM_EXIT_FAIL_ENTRY"));
+        let calls = host.vms.calls();
+        start_instance(&host, &app).await;
+        assert_eq!(host.vms.calls(), calls);
+    }
+
+    #[tokio::test]
+    async fn a_kvm_entry_failure_during_restore_is_retried_with_a_cold_boot() {
+        let host = test_host().await;
+        host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
+        let app = on_request();
+        host.state
+            .put_record(instance_record(|record| {
+                record.state = InstanceState::Idle;
+                record.on_request = true;
+                record.stop_requested = true;
+            }))
+            .await;
+        host.vms.refuse_wake(VmError::KvmEntryFailure);
+        assert!(resume_instance(&host, &app).await.is_err());
+        refresh_states(host.arc()).await;
+        assert!(host.state.record(&app_id()).await.unwrap().pending_kvm_retry());
+        start_instance(&host, &app).await;
+        assert_eq!(
+            host.vms.calls(),
+            vec![crate::ports::VmCall::Wake, crate::ports::VmCall::Boot]
+        );
+        assert_eq!(
+            host.state.record(&app_id()).await.unwrap().state,
+            InstanceState::Starting
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kvm_exit_during_initialization_is_retried_and_readiness_resets_the_host_budget() {
+        let host = test_host().await;
+        host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
+        let desired = on_request();
+        host.vms.boot_error(Some(VmError::KvmEntryFailure));
+        start_instance(&host, &desired).await;
+        let pending = host.state.record(&app_id()).await.unwrap();
+        assert!(pending.pending_kvm_retry());
+        assert_eq!(pending.kvm_entry_retries, 1);
+
+        host.vms.boot_error(None);
+        start_instance(&host, &desired).await;
+        let mut replacement = host.state.record(&app_id()).await.unwrap();
+        replacement.health.consecutive_successes = replacement.health_check.probe().healthy_threshold;
+        host.state.put_record(replacement.clone()).await;
+        let active = VmStatus {
+            active: true,
+            loaded: true,
+            started_this_boot: true,
+            ..UNKNOWN_VM
+        };
+        settle(host.arc(), replacement, active, false, false, now_ms()).await;
+        let running = host.state.record(&app_id()).await.unwrap();
+        assert_eq!(running.state, InstanceState::Running);
+        assert_eq!(running.kvm_entry_retries, 0);
+    }
+
+    #[tokio::test]
     async fn a_hypervisor_runtime_failure_replaces_the_vm_without_spending_the_apps_restart_budget() {
         use crate::adapters::vm::status::{
             FIRECRACKER_RUNTIME_ERROR_EXIT_CODE, FIRECRACKER_SIGBUS_EXIT_CODE,
@@ -1369,6 +1552,7 @@ mod tests {
                 failed: true,
                 loaded: true,
                 started_this_boot: true,
+                kvm_entry_failure: false,
                 exit: Some(exit),
             });
             start_instance(
@@ -1406,6 +1590,7 @@ mod tests {
                 active: false,
                 failed: exit != VmExit::Code(0),
                 started_this_boot: true,
+                kvm_entry_failure: false,
                 exit: Some(exit),
             });
             for _ in 0..3 {
@@ -2089,6 +2274,7 @@ mod tests {
             active: false,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: Some(VmExit::Code(137)),
         });
         host.state
@@ -2122,6 +2308,7 @@ mod tests {
             active: false,
             failed: true,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: Some(VmExit::Signal(libc::SIGKILL)),
         });
         host.state
@@ -2153,6 +2340,7 @@ mod tests {
                 active: false,
                 failed: false,
                 started_this_boot: true,
+                kvm_entry_failure: false,
                 exit: Some(VmExit::Code(1)),
             });
             host.state
@@ -2289,6 +2477,7 @@ mod tests {
             active: true,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: None,
         }
     }

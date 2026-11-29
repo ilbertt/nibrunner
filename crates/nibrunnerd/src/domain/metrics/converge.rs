@@ -772,6 +772,7 @@ mod tests {
             active: true,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: None,
         });
         // The guest is up and its tenant is listening: the test is the tenant, on the loopback.

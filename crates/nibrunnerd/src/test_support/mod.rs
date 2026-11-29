@@ -320,6 +320,7 @@ pub fn observed_instance(edit: impl FnOnce(&mut ObservedInstance)) -> ObservedIn
         present: true,
         running: true,
         exited: false,
+        pending_kvm_retry: false,
         refused: false,
     };
     edit(&mut value);

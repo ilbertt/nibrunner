@@ -39,6 +39,7 @@ pub struct VmStatus {
     pub active: bool,
     pub failed: bool,
     pub started_this_boot: bool,
+    pub kvm_entry_failure: bool,
     pub exit: Option<VmExit>,
 }
 
@@ -47,6 +48,7 @@ pub const UNKNOWN_VM: VmStatus = VmStatus {
     active: false,
     failed: false,
     started_this_boot: false,
+    kvm_entry_failure: false,
     exit: None,
 };
 
@@ -102,6 +104,7 @@ mod tests {
                 active: false,
                 failed: false,
                 started_this_boot: false,
+                kvm_entry_failure: false,
                 exit: None,
             }
         );

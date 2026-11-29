@@ -14,6 +14,7 @@ pub const FIRECRACKER_VERSION: &str = env!("NIBRUNNER_FIRECRACKER_VERSION");
 
 const RUNTIME_DIR_MODE: u32 = 0o700;
 const EXECUTABLE_MODE: u32 = 0o755;
+pub(super) const VMM_LOG_FILENAME: &str = "firecracker.log";
 const CONSOLE_TAIL_BYTES: u64 = 16 * 1024;
 
 pub fn carries_firecracker() -> bool {
@@ -142,12 +143,23 @@ impl VmProcesses {
     }
 
     pub(super) fn console_tail(&self, app_id: &AppId) -> std::io::Result<String> {
-        let mut file = std::fs::File::open(self.console_path(app_id))?;
-        let start = file.metadata()?.len().saturating_sub(CONSOLE_TAIL_BYTES);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.take(CONSOLE_TAIL_BYTES).read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+        log_tail(&self.console_path(app_id))
+    }
+
+    pub(super) fn vmm_log_tail(&self, record: &VmRecord) -> std::io::Result<String> {
+        if let Some(root) = &record.jail_root {
+            match log_tail(&root.join(VMM_LOG_FILENAME)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+        }
+        // A guest adopted from before --log-path has both streams in its original console.
+        self.console_tail(&record.app_id)
+    }
+
+    pub(super) fn kvm_entry_failure(&self, record: &VmRecord) -> bool {
+        self.vmm_log_tail(record)
+            .is_ok_and(|tail| has_kvm_entry_failure(&tail, &record.app_id))
     }
 
     pub fn read_record(&self, app_id: &AppId) -> Option<VmRecord> {
@@ -194,6 +206,10 @@ impl VmProcesses {
             active,
             failed: !active && !record.stop_requested && exit.is_some_and(|exit| exit != VmExit::Code(0)),
             started_this_boot,
+            kvm_entry_failure: !active
+                && started_this_boot
+                && !record.stop_requested
+                && self.kvm_entry_failure(&record),
             exit,
         }
     }
@@ -234,7 +250,12 @@ impl VmProcesses {
             .arg("--parent-cgroup")
             .arg(super::limits::CGROUP_PARENT);
         jail.limits.configure(&mut command);
-        command.arg("--").arg("--api-sock").arg("/api.sock");
+        command
+            .arg("--")
+            .arg("--api-sock")
+            .arg("/api.sock")
+            .arg("--log-path")
+            .arg(format!("/{VMM_LOG_FILENAME}"));
         if boot {
             command.arg("--config-file").arg("/firecracker.json");
         }
@@ -364,6 +385,38 @@ impl VmProcesses {
         }
         signal(record.pid, libc::SIGKILL);
     }
+}
+
+fn log_tail(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let start = file.metadata()?.len().saturating_sub(CONSOLE_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(CONSOLE_TAIL_BYTES).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+pub(super) fn has_kvm_entry_failure(tail: &str, app_id: &AppId) -> bool {
+    let prefix = format!("[{}:fc_vcpu ", super::jailer::jail_id(app_id));
+    tail.lines().any(|line| {
+        let Some((_, log)) = line.split_once(' ') else {
+            return false;
+        };
+        let Some((vcpu, diagnostic)) = log
+            .strip_prefix(&prefix)
+            .and_then(|log| log.split_once("] Received KVM_EXIT_FAIL_ENTRY signal: "))
+        else {
+            return false;
+        };
+        let Some((reason, cpu)) = diagnostic.split_once(" on cpu ") else {
+            return false;
+        };
+        vcpu.parse::<u32>().is_ok() && reason.parse::<u64>().is_ok() && cpu.parse::<u32>().is_ok()
+    })
 }
 
 fn is_alive(pid: i32) -> bool {
@@ -572,6 +625,56 @@ mod tests {
     }
 
     #[test]
+    fn an_unexpected_exit_recognizes_the_vcpu_diagnostic_even_with_a_zero_or_missing_exit_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let processes = processes(directory.path());
+        let app = app_id();
+        let console = processes.console_path(&app);
+        let id = super::super::jailer::jail_id(&app);
+        let mut record = VmRecord {
+            app_id: app.clone(),
+            pid: -1,
+            host_boot_id: processes.boot_id().into(),
+            started_at_ms: 0,
+            guest_image_version: None,
+            exit_code: None,
+            signal: None,
+            stop_requested: false,
+            jail_root: None,
+            jail_uid: None,
+        };
+        let diagnostic = format!(
+            "2026-11-29T10:30:59.160573945 [{id}:fc_vcpu 0] Received KVM_EXIT_FAIL_ENTRY signal: 7 on cpu 0"
+        );
+        for code in [None, Some(0), Some(1)] {
+            record.exit_code = code;
+            processes.write_record(&record).unwrap();
+            std::fs::write(&console, &diagnostic).unwrap();
+            assert!(processes.status(&app).kvm_entry_failure);
+            assert_eq!(processes.status(&app).exit, code.map(VmExit::Code));
+        }
+        for other in [
+            "KVM_EXIT_FAIL_ENTRY".into(),
+            diagnostic.replace(&id, "different-vm"),
+            diagnostic.replace("fc_vcpu 0", "main"),
+        ] {
+            std::fs::write(&console, other).unwrap();
+            assert!(!processes.status(&app).kvm_entry_failure);
+        }
+        record.jail_root = Some(directory.path().into());
+        processes.write_record(&record).unwrap();
+        let vmm_log = directory.path().join(VMM_LOG_FILENAME);
+        std::fs::write(&vmm_log, "no VMM error").unwrap();
+        std::fs::write(&console, &diagnostic).unwrap();
+        assert!(!processes.status(&app).kvm_entry_failure);
+        std::fs::write(&vmm_log, diagnostic).unwrap();
+        assert!(processes.status(&app).kvm_entry_failure);
+        record.stop_requested = true;
+        processes.write_record(&record).unwrap();
+        assert!(!processes.status(&app).kvm_entry_failure);
+    }
+
+    #[test]
     fn a_console_tail_is_bounded_and_keeps_the_final_failure_even_after_invalid_utf8() {
         let directory = tempfile::tempdir().unwrap();
         let processes = processes(directory.path());
@@ -692,7 +795,7 @@ mod tests {
             "--chroot-base-dir",
             "--cgroup cpu.max=100000 100000",
             "--cgroup memory.max=369098752",
-            "--cgroup memory.swap.max=0 -- --api-sock /api.sock",
+            "--cgroup memory.swap.max=0 -- --api-sock /api.sock --log-path /firecracker.log",
         ] {
             assert!(console.contains(argument), "{console}");
         }

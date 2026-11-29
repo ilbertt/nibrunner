@@ -234,6 +234,7 @@ mod tests {
             active: true,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: None,
         }
     }
@@ -244,6 +245,7 @@ mod tests {
             active: false,
             failed: false,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: Some(VmExit::Code(0)),
         }
     }
@@ -254,6 +256,7 @@ mod tests {
             active: false,
             failed: true,
             started_this_boot: true,
+            kvm_entry_failure: false,
             exit: Some(VmExit::Code(1)),
         }
     }

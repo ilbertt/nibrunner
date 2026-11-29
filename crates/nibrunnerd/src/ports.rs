@@ -137,6 +137,8 @@ pub enum VmError {
         summary: protocol::StateMessage,
         detail: String,
     },
+    #[error("Firecracker reported KVM_EXIT_FAIL_ENTRY")]
+    KvmEntryFailure,
     #[error("this host is busy starting other microVMs; retry later")]
     StartBusy,
     #[error("the saved microVM state cannot be restored: {reason}")]
