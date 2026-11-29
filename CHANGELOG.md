@@ -1,5 +1,11 @@
 # Changelog
 
+## [2026.11.18] - 2026-11-29
+
+### Fixes
+
+- Retry KVM entry failures before failing deployments (#402)
+
 ## [2026.11.17] - 2026-11-25
 
 ### Features
