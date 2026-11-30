@@ -19,6 +19,9 @@ use crate::services::reconcile_service::ReconcileService;
 /// that is what its document asks for is milliseconds, so this can be short.
 pub const RECONCILE_TICK: Duration = Duration::from_secs(5);
 
+// A running holder takes one pass to stop and another to forget before teardown can proceed.
+const MAX_VOLUME_FOLLOW_UPS: usize = 2;
+
 pub struct ConvergeController {
     host: Arc<Host>,
     reconciler: Arc<dyn ReconcileService>,
@@ -44,6 +47,17 @@ impl ConvergeController {
         true
     }
 
+    async fn converge_file_change(&self) {
+        if !self.converge_once().await {
+            return;
+        }
+        for _ in 0..MAX_VOLUME_FOLLOW_UPS {
+            if !self.host.state.has_deferred_work().await || !self.converge_once().await {
+                break;
+            }
+        }
+    }
+
     pub async fn converge_once(&self) -> bool {
         match crate::desired::read_desired_state(&self.host.config.desired_state_file) {
             Ok(Some(document)) => {
@@ -64,7 +78,7 @@ impl ConvergeController {
                         converge::detected(&self.host, &changes, Cause::Change, crate::clock::now_ms()).await;
                         Trigger::Change
                     }
-                    Ok(None) if !self.host.state.snapshot().await.deferred_work => return false,
+                    Ok(None) if !self.host.state.has_deferred_work().await => return false,
                     Ok(None) => Trigger::Deferred,
                     Err(error) => {
                         tracing::warn!(%error, "cron registrations could not follow the desired deployments");
@@ -93,7 +107,7 @@ impl ConvergeController {
         let Some(desired) = latest else {
             return false;
         };
-        let trigger = if self.host.state.snapshot().await.deferred_work {
+        let trigger = if self.host.state.has_deferred_work().await {
             Trigger::Deferred
         } else {
             Trigger::Tick
@@ -193,14 +207,14 @@ impl Controller for ConvergeController {
     async fn run(&self) {
         let watch = DesiredStateWatch::on(&self.host.config.desired_state_file);
         self.converge_accepted().await;
-        self.converge_once().await;
+        self.converge_file_change().await;
         // The watch outlives a tick so that its backstop, which is the only way a host without
         // inotify hears of the document moving, is not put off by a timer that fires first.
         let mut changed = std::pin::pin!(watch.changed());
         loop {
             tokio::select! {
                 _ = &mut changed => {
-                    self.converge_once().await;
+                    self.converge_file_change().await;
                     changed.set(watch.changed());
                 }
                 _ = tokio::time::sleep(RECONCILE_TICK) => {
@@ -835,6 +849,57 @@ mod tests {
             assert_eq!(host.vms.calls(), vec![VmCall::Boot]);
             host.vms.set_status(running_vm());
             controller
+        }
+
+        fn request_removal(host: &TestHost) {
+            let desired = desired_state(|state| {
+                state.instances.clear();
+                state.volumes = vec![desired_volume(|volume| {
+                    volume.desired_state = protocol::DesiredPresence::Absent;
+                })];
+            });
+            write_desired_state(&host.config.desired_state_file, &desired);
+        }
+
+        #[tokio::test]
+        async fn deleting_a_stopped_guest_tears_down_its_volume_before_the_next_tick() {
+            let _serial = ONE_HOST_AT_A_TIME.lock().await;
+            let (mut volumes, _) = volumes_on_a_device_that_can_die();
+            volumes.expect_teardown().once().returning(|_, _| Ok(()));
+            let host = host_over(volumes).await;
+            let controller = converged(&host).await;
+            host.vms.set_status(VmStatus::default());
+            request_removal(&host);
+
+            controller.converge_file_change().await;
+
+            assert!(host
+                .state
+                .snapshot()
+                .await
+                .deleted_volumes
+                .contains_key(&volume_id()));
+            assert!(!host.state.has_deferred_work().await);
+            assert!(host.vms.calls().contains(&VmCall::Discard));
+        }
+
+        #[tokio::test]
+        async fn a_guest_that_stays_running_keeps_its_volume_and_waits_for_the_tick() {
+            let _serial = ONE_HOST_AT_A_TIME.lock().await;
+            let (mut volumes, _) = volumes_on_a_device_that_can_die();
+            volumes.expect_teardown().never();
+            let host = host_over(volumes).await;
+            let controller = converged(&host).await;
+            request_removal(&host);
+
+            controller.converge_file_change().await;
+
+            assert_eq!(
+                host.vms.calls(),
+                vec![VmCall::Boot, VmCall::Stop, VmCall::Stop, VmCall::Stop]
+            );
+            assert!(host.state.has_deferred_work().await);
+            assert!(host.state.snapshot().await.deleted_volumes.is_empty());
         }
 
         #[tokio::test]

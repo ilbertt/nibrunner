@@ -136,6 +136,10 @@ impl HostState {
         lock.lock_owned().await
     }
 
+    pub async fn has_deferred_work(&self) -> bool {
+        self.snapshot.read().await.deferred_work
+    }
+
     pub async fn snapshot(&self) -> HostSnapshot {
         self.snapshot.read().await.clone()
     }
