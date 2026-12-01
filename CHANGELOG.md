@@ -1,5 +1,12 @@
 # Changelog
 
+## [2026.12.0] - 2026-12-01
+
+### Fixes
+
+- Acknowledge flushes on immutable export checkpoints (#405)
+- Recheck blocked volume removal after a desired state change (#404)
+
 ## [2026.11.18] - 2026-11-29
 
 ### Fixes
