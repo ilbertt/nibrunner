@@ -128,10 +128,12 @@ pub fn checkpoint_config(settings: &ZerofsSettings, config_file: &Path) -> Strin
          [aws]\n\
          region = \"${{{REGION_VARIABLE}}}\"\n\
          \n\
-         # No [filesystem], [lsm] or [gc]: every setting in them is about writing, and a checkpoint\n\
-         # server never writes. No [servers.rpc] either — checkpoints are created, listed and\n\
-         # deleted through the live server, which is the only process that can. No [prometheus]:\n\
-         # the live server holds that address, and a second binding is a startup failure.\n\
+         [filesystem]\n\
+         # An immutable checkpoint has no pending writes. ZeroFS otherwise sends a client flush\n\
+         # to its read-only database and returns EIO to the export reader.\n\
+         ignore_fsync = true\n\
+         \n\
+         # Only the live server manages checkpoints over RPC and owns the metrics listener.\n\
          [servers.nbd]\n\
          unix_socket = \"{}/${{{CHECKPOINT_VARIABLE}}}/{NBD_SOCKET_FILENAME}\"\n\
          \n\
@@ -399,7 +401,8 @@ mod tests {
     fn a_checkpoint_server_is_never_told_to_write() {
         let rendered = checkpoint_config(&settings(), config_file());
         let parsed: toml::Value = toml::from_str(&rendered).expect("valid toml");
-        for writing in ["lsm", "filesystem", "gc", "prometheus"] {
+        assert_eq!(parsed["filesystem"]["ignore_fsync"].as_bool(), Some(true));
+        for writing in ["lsm", "gc", "prometheus"] {
             assert!(parsed.get(writing).is_none(), "[{writing}] is in {rendered}");
         }
         assert!(parsed["servers"].get("rpc").is_none(), "{rendered}");
