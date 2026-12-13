@@ -83,6 +83,11 @@ journalctl -u nibrunnerd -f
 
 ## Upgrade an existing host
 
+Before starting the upgraded daemon, move the two address deny lists from `[network]` into
+[`[network.egress]`](/docs/getting-started/configuration#guest-egress-policy) and rename them
+`denied_addresses_v4` and `denied_addresses_v6`. Keep the existing CIDRs and any explicit empty
+lists. The old `[network]` table by itself is no longer accepted.
+
 The HTTP listener runs in a separate worker. A daemon restart transfers the listener to its
 replacement while the old worker finishes responses already forwarded to running guests.
 Requests waiting for an idle app, or still forwarded through its wake activator, depend on the

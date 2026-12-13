@@ -58,9 +58,9 @@ checkpoint_cache_dir = "/data/zerofs-checkpoint"
 store_url = "s3://nibrunner-exports-eu-west-2-123456789012/exports"
 staging_dir = "/var/lib/nibrunner/exports"
 
-[network]
-denied_egress_addresses_v4 = []
-denied_egress_addresses_v6 = []
+[network.egress]
+denied_addresses_v4 = []
+denied_addresses_v6 = []
 
 [proxy.http]
 listen_address = "0.0.0.0"

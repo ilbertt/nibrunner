@@ -243,31 +243,96 @@
       ]
     },
     "network": {
-      "description": "The ranges a guest is denied by name, on top of the blanket rules: public addresses that are\nstill yours, and that a tenant must not reach. Both may be empty; both must be there.",
+      "description": "Each IP family needs an explicit list, even if it is empty.",
       "type": "object",
       "properties": {
         "denied_egress_addresses_v4": {
-          "description": "Each `a.b.c.d/n`, `n` at most 32.",
+          "description": "Legacy source for `egress.denied_addresses_v4`; requires an `egress` table.",
           "type": "array",
+          "deprecated": true,
           "items": {
             "type": "string",
-            "pattern": "^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$"
+            "pattern": "^\\s*[0-9]{1,3}(\\.[0-9]{1,3}){3}/\\+?0*([0-9]|[12][0-9]|3[0-2])\\s*$"
           }
         },
         "denied_egress_addresses_v6": {
-          "description": "Each `addr/n`, `n` at most 128.",
+          "description": "Legacy source for `egress.denied_addresses_v6`; requires an `egress` table.",
           "type": "array",
+          "deprecated": true,
           "items": {
             "type": "string",
-            "pattern": "^[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*/[0-9]{1,3}$"
+            "pattern": "^\\s*[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*/\\+?0*([0-9]{1,2}|1[01][0-9]|12[0-8])\\s*$"
           }
+        },
+        "egress": {
+          "$ref": "#/$defs/network.egress"
         }
       },
       "additionalProperties": false,
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "properties": {
+                "egress": {
+                  "required": [
+                    "denied_addresses_v4"
+                  ]
+                }
+              }
+            },
+            {
+              "required": [
+                "denied_egress_addresses_v4"
+              ]
+            }
+          ]
+        },
+        {
+          "anyOf": [
+            {
+              "properties": {
+                "egress": {
+                  "required": [
+                    "denied_addresses_v6"
+                  ]
+                }
+              }
+            },
+            {
+              "required": [
+                "denied_egress_addresses_v6"
+              ]
+            }
+          ]
+        }
+      ],
       "required": [
-        "denied_egress_addresses_v4",
-        "denied_egress_addresses_v6"
+        "egress"
       ]
+    },
+    "network.egress": {
+      "description": "Additional guest destination denies. If also supplied under `network`, the lists must match.",
+      "type": "object",
+      "properties": {
+        "denied_addresses_v4": {
+          "description": "IPv4 CIDRs with prefix lengths from 0 to 32. May be empty.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^\\s*[0-9]{1,3}(\\.[0-9]{1,3}){3}/\\+?0*([0-9]|[12][0-9]|3[0-2])\\s*$"
+          }
+        },
+        "denied_addresses_v6": {
+          "description": "IPv6 CIDRs with prefix lengths from 0 to 128. May be empty.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^\\s*[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*/\\+?0*([0-9]{1,2}|1[01][0-9]|12[0-8])\\s*$"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "paths": {
       "description": "Every one an absolute path, and every one this host's alone.",

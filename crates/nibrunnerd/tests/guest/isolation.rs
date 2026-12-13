@@ -128,7 +128,7 @@ async fn an_address_the_configuration_denies_cannot_be_reached() {
 
     // A second host, the same in every way but the range it refuses.
     let Some(closed) = crate::host_with(|config| {
-        config.denied_egress_addresses_v4 = vec![endpoint.denied_cidr()];
+        config.egress.denied_addresses_v4 = vec![endpoint.denied_cidr()];
     })
     .await
     else {
@@ -323,8 +323,8 @@ async fn an_existing_guest_is_disconnected_when_firewall_repair_fails_and_reconn
     assert!(client.get(&url).send().await.is_ok());
     let valid = nft_render::FirewallState {
         instances: nibrunnerd::domain::reconcile::network::forwarded_instances(&host.host).await,
-        denied_egress_addresses_v4: host.host.config.denied_egress_addresses_v4.clone(),
-        denied_egress_addresses_v6: host.host.config.denied_egress_addresses_v6.clone(),
+        denied_egress_addresses_v4: host.host.config.egress.denied_addresses_v4.clone(),
+        denied_egress_addresses_v6: host.host.config.egress.denied_addresses_v6.clone(),
     };
     HostCommands
         .stdout_of(CommandRequest::new(&[

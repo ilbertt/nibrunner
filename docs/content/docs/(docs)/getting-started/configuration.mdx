@@ -60,6 +60,7 @@ A complete configuration that works as-is:
 | `[artifacts]`, `[exports]` | Directories on the local disk. |
 | `[volumes]` | `backend = "local-file"`: sparse files on the local disk. |
 | `[cron]` | At most 10 jobs per app, scheduled in UTC. Both values are written explicitly. |
+| [`[network.egress]`](/docs/reference/config#hostconfig-network) | Both additional destination deny lists are empty. Built-in firewall rules still apply. |
 | `[proxy.http]` | Plain HTTP on all addresses, port 80. |
 | `[logs]` | The newest 256 MiB of each app's output. |
 
@@ -92,6 +93,23 @@ must be outside the range `21000` to `21000 + 8 × max_apps − 1`. Port `0` is 
   the file.
 
 Which apps run on the host is defined in `desired.json`, not in `config.toml`.
+
+## Guest egress policy
+
+The [`[network.egress]`](/docs/reference/config#hostconfig-network) table is required. Set
+`denied_addresses_v4` and `denied_addresses_v6` explicitly, using CIDR ranges. Use `[]` for an
+IP family with no additional denies. These lists do not replace the built-in firewall rules.
+
+```toml
+[network.egress]
+denied_addresses_v4 = ["192.0.2.0/24"]
+denied_addresses_v6 = []
+```
+
+During migration, either list can still come from the corresponding legacy
+`denied_egress_addresses_v4` or `denied_egress_addresses_v6` key under `[network]`, but
+`[network.egress]` must exist. If both keys for one family are present, their entries must
+match in order after whitespace around each CIDR is trimmed. The daemon rejects conflicts.
 
 ## Cron policy
 

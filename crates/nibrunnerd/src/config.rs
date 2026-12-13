@@ -1,5 +1,10 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+
+mod egress;
+
+pub use egress::EgressConfig;
+use egress::NetworkFile;
 
 pub const DEFAULT_CONFIG_FILE: &str = "/etc/nibrunner/config.toml";
 pub const CONFIG_FILE_VARIABLE: &str = "NIBRUNNER_CONFIG";
@@ -251,8 +256,7 @@ pub struct HostConfig {
     pub artifact_store_url: String,
     pub storage_prefix: String,
     pub volumes: VolumeBackend,
-    pub denied_egress_addresses_v4: Vec<String>,
-    pub denied_egress_addresses_v6: Vec<String>,
+    pub egress: EgressConfig,
     pub proxy: ProxyConfig,
     pub metrics: Option<MetricsConfig>,
     pub filesystem: Option<FilesystemConfig>,
@@ -323,8 +327,6 @@ mod file {
     const STORE_URL: &str = "^(s3://[^/]+|/)";
     /// No leading or trailing `/`, and no empty, `.` or `..` segment.
     const STORAGE_PREFIX: &str = r"^(?!\.\.?(/|$))[^/]+(/(?!\.\.?(/|$))[^/]+)*$";
-    const CIDR_V4: &str = r"^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$";
-    const CIDR_V6: &str = "^[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*/[0-9]{1,3}$";
 
     /// A host's `config.toml`. Each configured section names its required keys. The reader
     /// rejects unknown keys and accepts older metrics sections with outbound monitoring disabled.
@@ -358,7 +360,7 @@ mod file {
         /// Where a checkpoint goes when the document asks for it as a bundle.
         pub(super) exports: Option<Exports>,
         /// What a guest is denied, by name.
-        pub(super) network: Option<Network>,
+        pub(super) network: Option<super::NetworkFile>,
         /// Absent serves nothing: no hostname, no raw port.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub(super) proxy: Option<Proxy>,
@@ -523,20 +525,6 @@ mod file {
         /// The checkpoint reader's own cache.
         #[schemars(pattern(ABSOLUTE_PATH))]
         pub(super) checkpoint_cache_dir: Option<String>,
-    }
-
-    /// The ranges a guest is denied by name, on top of the blanket rules: public addresses that are
-    /// still yours, and that a tenant must not reach. Both may be empty; both must be there.
-    #[derive(Debug, Serialize, Deserialize, JsonSchema)]
-    #[serde(deny_unknown_fields)]
-    #[schemars(rename = "network")]
-    pub(super) struct Network {
-        /// Each `a.b.c.d/n`, `n` at most 32.
-        #[schemars(inner(pattern(CIDR_V4)))]
-        pub(super) denied_egress_addresses_v4: Option<Vec<String>>,
-        /// Each `addr/n`, `n` at most 128.
-        #[schemars(inner(pattern(CIDR_V6)))]
-        pub(super) denied_egress_addresses_v6: Option<Vec<String>>,
     }
 
     /// Every way in. Each section under here is absent or complete, and each binds an address of
@@ -841,22 +829,7 @@ impl HostConfig {
                 required_str("volumes.storage_prefix", &volumes.storage_prefix)?,
             )?,
             volumes: backend,
-            denied_egress_addresses_v4: cidrs(
-                "network.denied_egress_addresses_v4",
-                required(
-                    "network.denied_egress_addresses_v4",
-                    network.denied_egress_addresses_v4.as_ref(),
-                )?,
-                Family::V4,
-            )?,
-            denied_egress_addresses_v6: cidrs(
-                "network.denied_egress_addresses_v6",
-                required(
-                    "network.denied_egress_addresses_v6",
-                    network.denied_egress_addresses_v6.as_ref(),
-                )?,
-                Family::V6,
-            )?,
+            egress: network.parse()?,
             proxy,
             metrics,
             filesystem,
@@ -935,8 +908,7 @@ impl HostConfig {
             artifact_store_url: state_dir.join("artifact-store").display().to_string(),
             storage_prefix: "volumes".to_string(),
             volumes: VolumeBackend::LocalFile,
-            denied_egress_addresses_v4: vec![],
-            denied_egress_addresses_v6: vec![],
+            egress: EgressConfig::default(),
             proxy: ProxyConfig::default(),
             metrics: None,
             filesystem: None,
@@ -995,8 +967,7 @@ impl HostConfig {
                 checkpoint_config_file: PathBuf::from("/etc/zerofs/checkpoint.toml"),
                 checkpoint_cache_dir: PathBuf::from("/data/zerofs-checkpoint"),
             })),
-            denied_egress_addresses_v4: vec![],
-            denied_egress_addresses_v6: vec![],
+            egress: EgressConfig::default(),
             proxy: ProxyConfig {
                 http: Some(HttpListener {
                     fallback: Some(HttpFallback {
@@ -1048,10 +1019,9 @@ impl HostConfig {
     }
 
     /// The file as a JSON Schema, for an editor and for the reference the docs site renders from
-    /// it. It is the *serialize* contract of the document [`Self::to_document`] writes: every key
-    /// written unconditionally is required in the schema. The reader also accepts older metrics
-    /// sections that omit outbound monitoring. TOML has no null, so the null every `Option` would
-    /// admit is taken back out.
+    /// it. It is based on the *serialize* contract of [`Self::to_document`] and includes the
+    /// legacy sources for egress lists. The reader also accepts older metrics sections that omit
+    /// outbound monitoring. TOML has no null, so the null every `Option` would admit is taken back out.
     pub fn schema() -> schemars::Schema {
         let mut schema = schemars::generate::SchemaSettings::draft2020_12()
             .for_serialize()
@@ -1109,10 +1079,7 @@ impl HostConfig {
                 store_url: Some(self.export_store_url.clone()),
                 staging_dir: text(&self.export_staging_dir),
             }),
-            network: Some(file::Network {
-                denied_egress_addresses_v4: Some(self.denied_egress_addresses_v4.clone()),
-                denied_egress_addresses_v6: Some(self.denied_egress_addresses_v6.clone()),
-            }),
+            network: Some(NetworkFile::from_egress(&self.egress)),
             // Left out rather than written as an empty `[proxy]`: both read back the same.
             proxy: (self.proxy != ProxyConfig::default()).then(|| file::Proxy {
                 http: self.proxy.http.as_ref().map(|http| file::Http {
@@ -1561,56 +1528,6 @@ fn listener(field: &str, port: u16, max_apps: u32) -> Result<u16, ConfigError> {
     Ok(port)
 }
 
-enum Family {
-    V4,
-    V6,
-}
-
-fn cidrs(field: &str, values: &[String], family: Family) -> Result<Vec<String>, ConfigError> {
-    values
-        .iter()
-        .map(|value| {
-            let value = value.trim();
-            let (address, length) = value.split_once('/').ok_or_else(|| {
-                ConfigError::invalid(field, format!("a CIDR range, but {value} has no prefix length"))
-            })?;
-            let bits: u8 = length.parse().map_err(|_| {
-                ConfigError::invalid(
-                    field,
-                    format!("a CIDR range, but {length} is not a prefix length"),
-                )
-            })?;
-            let widest = match family {
-                Family::V4 => {
-                    address.parse::<Ipv4Addr>().map_err(|_| {
-                        ConfigError::invalid(
-                            field,
-                            format!("an IPv4 range, but {address} is not an IPv4 address"),
-                        )
-                    })?;
-                    32
-                }
-                Family::V6 => {
-                    address.parse::<Ipv6Addr>().map_err(|_| {
-                        ConfigError::invalid(
-                            field,
-                            format!("an IPv6 range, but {address} is not an IPv6 address"),
-                        )
-                    })?;
-                    128
-                }
-            };
-            if bits > widest {
-                return Err(ConfigError::invalid(
-                    field,
-                    format!("a range, and /{bits} is wider than the {widest} bits an address has"),
-                ));
-            }
-            Ok(value.to_string())
-        })
-        .collect()
-}
-
 fn object_store_url(field: &str, value: &str) -> Result<String, ConfigError> {
     let value = value.trim();
     if let Some(rest) = value.strip_prefix("s3://") {
@@ -1859,9 +1776,9 @@ storage_prefix = "volumes"
 store_url = "/var/lib/nibrunner/export-store"
 staging_dir = "/var/lib/nibrunner/exports"
 
-[network]
-denied_egress_addresses_v4 = []
-denied_egress_addresses_v6 = []
+[network.egress]
+denied_addresses_v4 = []
+denied_addresses_v6 = []
 "#;
 
     /// A key as the refusals name it: `section.key`, or the bare key above the first section.
@@ -2020,8 +1937,8 @@ denied_egress_addresses_v6 = []
             "volumes.storage_prefix",
             "exports.store_url",
             "exports.staging_dir",
-            "network.denied_egress_addresses_v4",
-            "network.denied_egress_addresses_v6",
+            "network.egress.denied_addresses_v4",
+            "network.egress.denied_addresses_v6",
         ] {
             let message = refused(&without(field));
             assert!(message.contains(field), "{field}: {message}");
@@ -2034,7 +1951,9 @@ denied_egress_addresses_v6 = []
         for section in ["cron", "paths", "artifacts", "volumes", "exports", "network"] {
             let stripped: String = WHOLE
                 .split("\n\n")
-                .filter(|block| !block.starts_with(&format!("[{section}]")))
+                .filter(|block| {
+                    !block.starts_with(&format!("[{section}]")) && !block.starts_with(&format!("[{section}."))
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n");
             let message = refused(&stripped);
@@ -2348,35 +2267,37 @@ denied_egress_addresses_v6 = []
 
     #[test]
     fn a_range_that_nft_would_reject_is_refused_before_the_ruleset_is_rendered() {
-        let bad = |value: &str| refused(&document(&[("network.denied_egress_addresses_v4", value)], ""));
+        let bad = |value: &str| refused(&document(&[("network.egress.denied_addresses_v4", value)], ""));
         assert!(bad("[\"172.31.0.0\"]").contains("prefix length"));
         assert!(bad("[\"172.31.0.0/33\"]").contains("wider"));
         assert!(bad("[\"fd00::/8\"]").contains("IPv4"));
         assert!(bad("[\"10.0.0.0/eight\"]").contains("not a prefix length"));
         assert!(refused(&document(
-            &[("network.denied_egress_addresses_v6", "[\"172.31.0.0/16\"]")],
+            &[("network.egress.denied_addresses_v6", "[\"172.31.0.0/16\"]")],
             ""
         ))
         .contains("IPv6"));
         assert!(refused(&document(
-            &[("network.denied_egress_addresses_v6", "[\"fd00::/129\"]")],
+            &[("network.egress.denied_addresses_v6", "[\"fd00::/129\"]")],
             ""
         ))
         .contains("wider"));
         assert_eq!(
             parsed(&document(
-                &[("network.denied_egress_addresses_v4", "[\"172.31.0.0/16\"]")],
+                &[("network.egress.denied_addresses_v4", "[\"172.31.0.0/16\"]")],
                 ""
             ))
-            .denied_egress_addresses_v4,
+            .egress
+            .denied_addresses_v4,
             vec!["172.31.0.0/16".to_string()]
         );
         assert_eq!(
             parsed(&document(
-                &[("network.denied_egress_addresses_v6", "[\" fd00::/8 \"]")],
+                &[("network.egress.denied_addresses_v6", "[\" fd00::/8 \"]")],
                 ""
             ))
-            .denied_egress_addresses_v6,
+            .egress
+            .denied_addresses_v6,
             vec!["fd00::/8".to_string()]
         );
     }
@@ -2701,7 +2622,7 @@ checkpoint_cache_dir = "/data/zerofs-checkpoint"
                 ("paths.state_dir", "\"/srv/nibrunner\""),
                 ("paths.snapshot_dir", "\"/mnt/cache/snapshots\""),
                 ("artifacts.store_url", "\"s3://nibrun-artifacts/prod\""),
-                ("network.denied_egress_addresses_v4", "[\"172.31.0.0/16\"]"),
+                ("network.egress.denied_addresses_v4", "[\"172.31.0.0/16\"]"),
             ],
             r#"[proxy.http]
 listen_address = "0.0.0.0"
@@ -2730,7 +2651,7 @@ keep_mib_per_app = 64
         assert_eq!(config.snapshot_dir, PathBuf::from("/mnt/cache/snapshots"));
         assert_eq!(config.artifact_store_url, "s3://nibrun-artifacts/prod");
         assert_eq!(
-            config.denied_egress_addresses_v4,
+            config.egress.denied_addresses_v4,
             vec!["172.31.0.0/16".to_string()]
         );
         assert_eq!(
@@ -2788,6 +2709,70 @@ keep_mib_per_app = 64
         }
 
         #[test]
+        fn legacy_egress_lists_do_not_replace_the_required_table() {
+            let legacy = whole()
+                .replace("[network.egress]", "[network]")
+                .replace("denied_addresses_", "denied_egress_addresses_");
+            assert!(refused(&legacy).contains("network.egress"));
+            assert!(!validator().is_valid(&json(&legacy)));
+        }
+
+        #[test]
+        fn legacy_egress_cidrs_are_preserved_and_written_only_in_the_canonical_table() {
+            let base = whole().replace(
+                "[network.egress]\ndenied_addresses_v4 = []\ndenied_addresses_v6 = []",
+                "",
+            );
+            let validator = validator();
+            for lists in [
+                "[network]\ndenied_egress_addresses_v4 = [\"172.31.0.0/16\"]\n\
+                 denied_egress_addresses_v6 = [\" fd00::/8 \"]\n[network.egress]\n",
+                "[network]\ndenied_egress_addresses_v4 = [\"172.31.0.0/16\"]\n\
+                 [network.egress]\ndenied_addresses_v6 = [\"fd00::/8\"]\n",
+                "[network]\ndenied_egress_addresses_v6 = [\" fd00::/8 \"]\n\
+                 [network.egress]\ndenied_addresses_v4 = [\"172.31.0.0/16\"]\n\
+                 denied_addresses_v6 = [\"fd00::/8\"]\n",
+            ] {
+                let text = format!("{base}{lists}");
+                let config = parsed(&text);
+                assert!(validator.is_valid(&json(&text)), "{lists}");
+                assert_eq!(config.egress.denied_addresses_v4, ["172.31.0.0/16"]);
+                assert_eq!(config.egress.denied_addresses_v6, ["fd00::/8"]);
+                let written = config.to_toml();
+                let json = json(&written);
+                assert_eq!(
+                    json["network"],
+                    serde_json::json!({ "egress": {
+                        "denied_addresses_v4": ["172.31.0.0/16"],
+                        "denied_addresses_v6": ["fd00::/8"]
+                    } })
+                );
+                assert!(validator.is_valid(&json));
+                assert_eq!(parsed(&written), config);
+            }
+        }
+
+        #[test]
+        fn conflicting_egress_lists_are_refused_instead_of_discarding_a_deny() {
+            for (family, cidr) in [("v4", "172.31.0.0/16"), ("v6", "fd00::/8")] {
+                let text = whole().replace(
+                    "[network.egress]",
+                    &format!("[network]\ndenied_egress_addresses_{family} = [\"{cidr}\"]\n[network.egress]"),
+                );
+                let error = refused(&text);
+                assert!(
+                    error.contains(&format!("network.egress.denied_addresses_{family}")),
+                    "{error}"
+                );
+                assert!(
+                    error.contains(&format!("network.denied_egress_addresses_{family}")),
+                    "{error}"
+                );
+                assert!(error.contains("conflict"), "{error}");
+            }
+        }
+
+        #[test]
         fn an_older_metrics_section_reads_as_disabled_and_writes_the_required_field() {
             let legacy = document(&[], "[metrics]\nport = 9100\nlisten_address = \"127.0.0.1\"\n");
             let validator = validator();
@@ -2814,8 +2799,8 @@ keep_mib_per_app = 64
                 document(
                     &[
                         ("artifacts.store_url", "\"s3://nibrun-artifacts\""),
-                        ("network.denied_egress_addresses_v4", "[\"172.31.0.0/16\"]"),
-                        ("network.denied_egress_addresses_v6", "[\"fd00::/8\"]"),
+                        ("network.egress.denied_addresses_v4", "[\"172.31.0.0/16\"]"),
+                        ("network.egress.denied_addresses_v6", "[\"fd00::/8\"]"),
                     ],
                     &bound(
                         "[proxy.http]\nport = 443\n\n[proxy.http.tls]\ncertificate = \"/etc/nibrunner/origin.crt\"\nkey = \"/etc/nibrunner/origin.key\"\n\n[proxy.http.tls.client_ca]\ncertificate = \"/etc/nibrunner/origin-pull-ca.pem\"\n\n[proxy.raw]\nmax_ports_per_guest = 7\n\n[metrics]\noutbound_monitoring = true\nport = 9100\nlisten_address = \"127.0.0.1\"\n",
@@ -2846,7 +2831,8 @@ keep_mib_per_app = 64
                 "volumes.backend",
                 "volumes.storage_prefix",
                 "exports.staging_dir",
-                "network.denied_egress_addresses_v6",
+                "network.egress.denied_addresses_v4",
+                "network.egress.denied_addresses_v6",
             ]
             .into_iter()
             .map(without)
@@ -2868,9 +2854,11 @@ keep_mib_per_app = 64
                     ("volumes.storage_prefix", "\"volumes/\""),
                     ("volumes.storage_prefix", "\"a//b\""),
                     ("volumes.storage_prefix", "\"a/../b\""),
-                    ("network.denied_egress_addresses_v4", "[\"172.31.0.0\"]"),
-                    ("network.denied_egress_addresses_v4", "[\"fd00::/8\"]"),
-                    ("network.denied_egress_addresses_v6", "[\"172.31.0.0/16\"]"),
+                    ("network.egress.denied_addresses_v4", "[\"172.31.0.0\"]"),
+                    ("network.egress.denied_addresses_v4", "[\"172.31.0.0/33\"]"),
+                    ("network.egress.denied_addresses_v4", "[\"fd00::/8\"]"),
+                    ("network.egress.denied_addresses_v6", "[\"172.31.0.0/16\"]"),
+                    ("network.egress.denied_addresses_v6", "[\"fd00::/129\"]"),
                 ]
                 .into_iter()
                 .map(|change| document(&[change], "")),
