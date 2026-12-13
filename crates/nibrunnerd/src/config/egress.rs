@@ -1,5 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use nft_render::DeniedTcpEgressPorts;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,7 @@ use super::{required, ConfigError};
 pub struct EgressConfig {
     pub denied_addresses_v4: Vec<String>,
     pub denied_addresses_v6: Vec<String>,
+    pub denied_tcp_egress_ports: DeniedTcpEgressPorts,
 }
 
 const CIDR_V4: &str = r"^\s*[0-9]{1,3}(\.[0-9]{1,3}){3}/\+?0*([0-9]|[12][0-9]|3[0-2])\s*$";
@@ -54,6 +56,28 @@ struct EgressFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(inner(pattern(CIDR_V6)))]
     denied_addresses_v6: Option<Vec<String>>,
+    /// Optional destination-port policy for forwarded guest TCP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp: Option<TcpFile>,
+}
+
+const TCP_PORT_ENTRY: &str = concat!(
+    r"^(?:\*|0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])",
+    r"(?:-0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?)$"
+);
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "network.egress.tcp")]
+struct TcpFile {
+    /// Decimal port strings (1–65535), inclusive ascending ranges, or a sole `*` for all TCP.
+    /// Omit the list or use an empty array for no additional TCP restrictions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        inner(pattern(TCP_PORT_ENTRY)),
+        extend("if" = { "contains": { "const": "*" } }, "then" = { "maxItems": 1 })
+    )]
+    denied_ports: Option<Vec<String>>,
 }
 
 impl NetworkFile {
@@ -68,6 +92,19 @@ impl NetworkFile {
                 egress.denied_addresses_v6.as_deref(),
                 self.denied_egress_addresses_v6.as_deref(),
             )?,
+            denied_tcp_egress_ports: DeniedTcpEgressPorts::parse(
+                egress
+                    .tcp
+                    .as_ref()
+                    .and_then(|tcp| tcp.denied_ports.as_deref())
+                    .unwrap_or_default(),
+            )
+            .map_err(|error| {
+                ConfigError::invalid(
+                    "network.egress.tcp.denied_ports",
+                    format!("a valid TCP port list: {error}"),
+                )
+            })?,
         })
     }
 
@@ -76,6 +113,9 @@ impl NetworkFile {
             egress: Some(EgressFile {
                 denied_addresses_v4: Some(egress.denied_addresses_v4.clone()),
                 denied_addresses_v6: Some(egress.denied_addresses_v6.clone()),
+                tcp: Some(TcpFile {
+                    denied_ports: Some(egress.denied_tcp_egress_ports.to_entries()),
+                }),
             }),
             denied_egress_addresses_v4: None,
             denied_egress_addresses_v6: None,

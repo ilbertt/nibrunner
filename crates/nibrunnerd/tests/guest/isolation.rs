@@ -325,6 +325,7 @@ async fn an_existing_guest_is_disconnected_when_firewall_repair_fails_and_reconn
         instances: nibrunnerd::domain::reconcile::network::forwarded_instances(&host.host).await,
         denied_egress_addresses_v4: host.host.config.egress.denied_addresses_v4.clone(),
         denied_egress_addresses_v6: host.host.config.egress.denied_addresses_v6.clone(),
+        denied_tcp_egress_ports: host.host.config.egress.denied_tcp_egress_ports.clone(),
     };
     HostCommands
         .stdout_of(CommandRequest::new(&[

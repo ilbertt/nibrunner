@@ -4,7 +4,54 @@ use std::collections::BTreeSet;
 use std::process::Command;
 
 use nft_render::egress::{egress_listing, egress_transaction, parse_egress, EgressBindings, EgressCounts};
+use nft_render::{parse_kernel_ruleset, render_ruleset, DeniedTcpEgressPorts, FirewallState};
 use protocol::AppId;
+
+#[test]
+fn tcp_egress_denies_existing_and_new_guest_flows_but_not_inbound_replies() {
+    if std::env::var("NIBRUNNER_INTEGRATION").as_deref() != Ok("1") {
+        return;
+    }
+    let rules = |entries: &[&str]| {
+        render_ruleset(&FirewallState {
+            denied_tcp_egress_ports: DeniedTcpEgressPorts::parse(entries).unwrap(),
+            ..Default::default()
+        })
+    };
+    let output = Command::new("unshare")
+        .args([
+            "--mount-proc",
+            "-n",
+            "sh",
+            "-ec",
+            include_str!("fixtures/tcp-egress-traffic.sh"),
+        ])
+        .env("INITIAL", rules(&[]))
+        .env("SELECTED", rules(&["08080", "8082-8084", "8083-8085"]))
+        .env("ALL_TCP", rules(&["*"]))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshots = std::str::from_utf8(&output.stdout).unwrap().lines();
+    assert_eq!(
+        snapshots.clone().count(),
+        6,
+        "three policies exercised for each IP family"
+    );
+    for snapshot in snapshots {
+        let [echo, installed]: [String; 2] = serde_json::from_str(snapshot).unwrap();
+        let expected = parse_kernel_ruleset(&echo).expect("nft echoed both address families");
+        assert_eq!(
+            parse_kernel_ruleset(&installed).as_deref(),
+            Some(expected.as_str()),
+            "nft's committed transaction and read-back must agree for HostFirewall"
+        );
+    }
+}
 
 #[test]
 fn normal_connections_and_refusals_follow_the_tap_lease_across_firewall_replacement_and_reuse() {

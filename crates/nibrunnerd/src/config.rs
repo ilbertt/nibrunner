@@ -2480,7 +2480,7 @@ checkpoint_cache_dir = "/data/zerofs-checkpoint"
             document(
                 &[],
                 &bound(
-                    "\n[proxy.http]\nport = 80\n\n[metrics]\noutbound_monitoring = false\nport = 9100\nlisten_address = \"127.0.0.1\"\n\n[logs]\nkeep_mib_per_app = 256\n"
+                    "\n[network.egress.tcp]\ndenied_ports = []\n\n[proxy.http]\nport = 80\n\n[metrics]\noutbound_monitoring = false\nport = 9100\nlisten_address = \"127.0.0.1\"\n\n[logs]\nkeep_mib_per_app = 256\n"
                 )
             )
         );
@@ -2744,12 +2744,61 @@ keep_mib_per_app = 64
                     json["network"],
                     serde_json::json!({ "egress": {
                         "denied_addresses_v4": ["172.31.0.0/16"],
-                        "denied_addresses_v6": ["fd00::/8"]
+                        "denied_addresses_v6": ["fd00::/8"],
+                        "tcp": { "denied_ports": [] }
                     } })
                 );
                 assert!(validator.is_valid(&json));
                 assert_eq!(parsed(&written), config);
             }
+        }
+
+        #[test]
+        fn tcp_egress_port_lists_are_optional_and_roundtrip_as_canonical_policy() {
+            use nft_render::DeniedTcpEgressPorts;
+
+            let validator = validator();
+            for (extra, expected) in [
+                ("", &[][..]),
+                ("[network.egress.tcp]\n", &[][..]),
+                ("[network.egress.tcp]\ndenied_ports = []\n", &[][..]),
+                (
+                    "[network.egress.tcp]\ndenied_ports = [\"65535\", \"027-29\", \"25-27\", \"25\"]\n",
+                    &["25-29", "65535"][..],
+                ),
+                ("[network.egress.tcp]\ndenied_ports = [\"*\"]\n", &["*"][..]),
+            ] {
+                let text = document(&[], extra);
+                assert!(validator.is_valid(&json(&text)), "{extra}");
+                let config = parsed(&text);
+                assert_eq!(
+                    config.egress.denied_tcp_egress_ports,
+                    DeniedTcpEgressPorts::parse(expected).unwrap(),
+                    "{extra}"
+                );
+                let written = config.to_toml();
+                let encoded = json(&written);
+                assert_eq!(
+                    encoded["network"]["egress"]["tcp"]["denied_ports"],
+                    serde_json::json!(expected)
+                );
+                assert!(validator.is_valid(&encoded));
+                assert_eq!(parsed(&written), config);
+            }
+
+            for list in ["[\"*\", \"25\"]", "[\"0\"]", "[\"65536\"]", "[\"9-8\"]"] {
+                let text = document(&[], &format!("[network.egress.tcp]\ndenied_ports = {list}\n"));
+                assert!(refused(&text).contains("denied_ports"), "{list}");
+                if list != "[\"9-8\"]" {
+                    assert!(!validator.is_valid(&json(&text)), "{list}");
+                }
+            }
+            let numeric = document(&[], "[network.egress.tcp]\ndenied_ports = [25]\n");
+            assert!(matches!(
+                HostConfig::from_toml(&numeric),
+                Err(ConfigError::Malformed { .. })
+            ));
+            assert!(!validator.is_valid(&json(&numeric)));
         }
 
         #[test]

@@ -111,6 +111,20 @@ During migration, either list can still come from the corresponding legacy
 `[network.egress]` must exist. If both keys for one family are present, their entries must
 match in order after whitespace around each CIDR is trimmed. The daemon rejects conflicts.
 
+To deny forwarded TCP traffic from guests by destination port, set
+[`network.egress.tcp.denied_ports`](/docs/reference/config#networkegresstcp-denied_ports):
+
+```toml
+[network.egress.tcp]
+denied_ports = ["25", "587-589"]
+```
+
+Use quoted decimal ports from 1 to 65535, inclusive ascending ranges, or `["*"]` to deny all
+forwarded guest TCP on IPv4 and IPv6. Do not mix `"*"` with another entry. Omitting the table or
+list, or setting `denied_ports = []`, adds no TCP restrictions. This policy does not affect
+UDP, inbound connections, or guest replies to those connections. Changing the policy can also
+block traffic on existing outbound TCP connections.
+
 ## Cron policy
 
 `[cron]` sets the policy for every app on the host:

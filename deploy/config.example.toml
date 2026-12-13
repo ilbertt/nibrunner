@@ -62,6 +62,9 @@ staging_dir = "/var/lib/nibrunner/exports"
 denied_addresses_v4 = []
 denied_addresses_v6 = []
 
+[network.egress.tcp]
+denied_ports = []
+
 [proxy.http]
 listen_address = "0.0.0.0"
 port = 443

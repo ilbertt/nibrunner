@@ -330,6 +330,32 @@
             "type": "string",
             "pattern": "^\\s*[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*/\\+?0*([0-9]{1,2}|1[01][0-9]|12[0-8])\\s*$"
           }
+        },
+        "tcp": {
+          "description": "Optional destination-port policy for forwarded guest TCP.",
+          "$ref": "#/$defs/network.egress.tcp"
+        }
+      },
+      "additionalProperties": false
+    },
+    "network.egress.tcp": {
+      "type": "object",
+      "properties": {
+        "denied_ports": {
+          "description": "Decimal port strings (1–65535), inclusive ascending ranges, or a sole `*` for all TCP.\nOmit the list or use an empty array for no additional TCP restrictions.",
+          "type": "array",
+          "if": {
+            "contains": {
+              "const": "*"
+            }
+          },
+          "items": {
+            "type": "string",
+            "pattern": "^(?:\\*|0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])(?:-0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?)$"
+          },
+          "then": {
+            "maxItems": 1
+          }
         }
       },
       "additionalProperties": false

@@ -1,6 +1,7 @@
 use protocol::{AppId, GuestPort, HostPort, Ipv4Address};
 
 use crate::slot::{GUEST_NETWORK_CIDR, TAP_NAME_PREFIX};
+use crate::DeniedTcpEgressPorts;
 
 pub const NFTABLES_TABLE: &str = "nibrun";
 
@@ -75,6 +76,7 @@ pub struct FirewallState {
     pub instances: Vec<ForwardedInstance>,
     pub denied_egress_addresses_v4: Vec<String>,
     pub denied_egress_addresses_v6: Vec<String>,
+    pub denied_tcp_egress_ports: DeniedTcpEgressPorts,
 }
 
 fn tap_match() -> String {
@@ -220,6 +222,16 @@ fn denied_egress_rules(tap: &str, daddr: &str, cidrs: &[String]) -> Vec<String> 
         .collect()
 }
 
+fn denied_tcp_egress_rules<'a>(
+    tap: &'a str,
+    ports: &'a DeniedTcpEgressPorts,
+) -> impl Iterator<Item = String> + 'a {
+    // Not limited to new connections: replacing this policy does not clear conntrack.
+    ports.matches().map(move |port_match| {
+        format!("iifname {tap} {port_match} ct direction original {DENY} with tcp reset comment \"denied TCP egress port\"")
+    })
+}
+
 fn forward_chain_v4(state: &FirewallState) -> Vec<String> {
     let tap = tap_match();
     let mut rules = vec!["type filter hook forward priority filter; policy accept;".to_string()];
@@ -228,6 +240,7 @@ fn forward_chain_v4(state: &FirewallState) -> Vec<String> {
         "ip daddr",
         &state.denied_egress_addresses_v4,
     ));
+    rules.extend(denied_tcp_egress_rules(&tap, &state.denied_tcp_egress_ports));
     // Conntrack survives ruleset replacement. Refuse old inbound flows before the established
     // accept, while leaving replies to connections the guest opened alone.
     rules.extend(state.instances.iter().flat_map(|instance| {
@@ -272,6 +285,7 @@ fn forward_chain_v6(state: &FirewallState) -> Vec<String> {
         "ip6 daddr",
         &state.denied_egress_addresses_v6,
     ));
+    rules.extend(denied_tcp_egress_rules(&tap, &state.denied_tcp_egress_ports));
     rules.extend([
         "ct direction reply ct state established,related accept".to_string(),
         format!("iifname {tap} ip6 daddr {INSTANCE_METADATA_ADDRESS_V6} {DENY} comment \"instance metadata endpoint\""),
@@ -385,6 +399,7 @@ mod tests {
             instances,
             denied_egress_addresses_v4: v4.iter().map(|s| s.to_string()).collect(),
             denied_egress_addresses_v6: v6.iter().map(|s| s.to_string()).collect(),
+            denied_tcp_egress_ports: Default::default(),
         }
     }
 
