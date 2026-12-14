@@ -9,6 +9,7 @@ use super::{required, ConfigError};
 /// Extra destination ranges denied to guests, in addition to the firewall's built-in rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EgressConfig {
+    pub dns_relay: bool,
     pub denied_addresses_v4: Vec<String>,
     pub denied_addresses_v6: Vec<String>,
     pub denied_tcp_egress_ports: DeniedTcpEgressPorts,
@@ -34,6 +35,9 @@ const CIDR_V6: &str = r"^\s*[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*/\+?0*([0-9]{1,2}|1[01][
 ]))]
 pub(super) struct NetworkFile {
     egress: Option<EgressFile>,
+    /// Relay DNS to the public nameservers already configured in guests, even when forwarded UDP is denied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns_relay: Option<bool>,
     /// Legacy source for `egress.denied_addresses_v4`; requires an `egress` table.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(inner(pattern(CIDR_V4)), extend("deprecated" = true))]
@@ -98,13 +102,14 @@ port_file!(
     "network.egress.udp",
     "Decimal port strings (1–65535), inclusive ascending ranges, or a sole `*` for all UDP.",
     "Omit the list or use an empty array for no additional UDP restrictions.",
-    "Denying all UDP (or ports 53 and 443) can interrupt guest DNS and QUIC/HTTP/3, respectively."
+    "With the DNS relay off, denying UDP port 53 interrupts guest DNS. Denying UDP port 443 can interrupt QUIC/HTTP/3."
 );
 
 impl NetworkFile {
     pub(super) fn parse(&self) -> Result<EgressConfig, ConfigError> {
         let egress = required("network.egress", self.egress.as_ref())?;
         Ok(EgressConfig {
+            dns_relay: self.dns_relay.unwrap_or(false),
             denied_addresses_v4: Family::V4.resolve(
                 egress.denied_addresses_v4.as_deref(),
                 self.denied_egress_addresses_v4.as_deref(),
@@ -154,6 +159,7 @@ impl NetworkFile {
                     denied_ports: Some(egress.denied_udp_egress_ports.to_entries()),
                 }),
             }),
+            dns_relay: egress.dns_relay.then_some(true),
             denied_egress_addresses_v4: None,
             denied_egress_addresses_v6: None,
         }

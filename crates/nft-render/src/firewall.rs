@@ -1,3 +1,6 @@
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+use guest_contract::instance_env::DNS_SERVERS;
 use protocol::{AppId, GuestPort, HostPort, Ipv4Address};
 
 use crate::slot::{GUEST_NETWORK_CIDR, TAP_NAME_PREFIX};
@@ -9,6 +12,7 @@ pub const NFTABLES_FAMILIES: [&str; 2] = ["ip", "ip6"];
 
 pub const INSTANCE_METADATA_ADDRESS_V4: &str = "169.254.169.254";
 pub const INSTANCE_METADATA_ADDRESS_V6: &str = "fd00:ec2::254";
+pub const GUEST_DNS_RELAY: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 55), 1053);
 
 const OUTPUT_NAT_PRIORITY: i32 = -100;
 
@@ -74,6 +78,7 @@ pub struct ForwardedInstance {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FirewallState {
     pub instances: Vec<ForwardedInstance>,
+    pub dns_relay: bool,
     pub denied_egress_addresses_v4: Vec<String>,
     pub denied_egress_addresses_v6: Vec<String>,
     pub denied_tcp_egress_ports: DeniedTcpEgressPorts,
@@ -132,7 +137,7 @@ pub fn render_ruleset(state: &FirewallState) -> String {
     let mut v4_body = counter_objects(state);
     v4_body.extend(forward_chain_v4(state));
     v4_body.push(String::new());
-    v4_body.extend(input_chain_v4());
+    v4_body.extend(input_chain_v4(state.dns_relay));
     v4_body.push(String::new());
     v4_body.extend(nat_chains_v4(state));
     v4_body.push(String::new());
@@ -277,16 +282,44 @@ fn forward_chain_v4(state: &FirewallState) -> Vec<String> {
     chain("forward {", &rules)
 }
 
-fn input_chain_v4() -> Vec<String> {
-    let tap = tap_match();
-    chain(
-        "input {",
-        &[
-            "type filter hook input priority filter; policy accept;".to_string(),
-            format!("iifname {tap} ct direction reply ct state established,related accept"),
-            format!("iifname {tap} {DENY} comment \"guest to host\""),
-        ],
+fn guest_dns_source() -> String {
+    // The FIB confirms the source belongs to this TAP's subnet; only its guest address is usable.
+    format!(
+        "iifname {} ip saddr {GUEST_NETWORK_CIDR} ip saddr & 0.0.0.3 == 0.0.0.2 fib saddr . iif oif exists",
+        tap_match()
     )
+}
+
+fn guest_dns_destinations() -> String {
+    let mut servers = DNS_SERVERS;
+    // nft lists anonymous address sets in address order, which must match the transaction echo.
+    servers.sort_unstable();
+    set(&servers)
+}
+
+fn input_chain_v4(dns_relay: bool) -> Vec<String> {
+    let tap = tap_match();
+    let mut rules = vec!["type filter hook input priority filter; policy accept;".to_string()];
+    if dns_relay {
+        let endpoint = format!(
+            "ip daddr {} meta l4proto {{ tcp, udp }} th dport {}",
+            GUEST_DNS_RELAY.ip(),
+            GUEST_DNS_RELAY.port()
+        );
+        rules.extend([
+            format!(
+                "{} {endpoint} ct status dnat ct direction original ct original ip daddr {} ct original proto-dst 53 accept",
+                guest_dns_source(),
+                guest_dns_destinations()
+            ),
+            format!("iifname != \"lo\" {endpoint} {DENY}"),
+        ]);
+    }
+    rules.extend([
+        format!("iifname {tap} ct direction reply ct state established,related accept"),
+        format!("iifname {tap} {DENY} comment \"guest to host\""),
+    ]);
+    chain("input {", &rules)
 }
 
 fn forward_chain_v6(state: &FirewallState) -> Vec<String> {
@@ -326,6 +359,13 @@ fn input_chain_v6() -> Vec<String> {
 fn nat_chains_v4(state: &FirewallState) -> Vec<String> {
     let tap = tap_match();
     let mut prerouting = vec!["type nat hook prerouting priority dstnat; policy accept;".to_string()];
+    if state.dns_relay {
+        prerouting.push(format!(
+            "{} ip daddr {} meta l4proto {{ tcp, udp }} th dport 53 dnat to {GUEST_DNS_RELAY}",
+            guest_dns_source(),
+            guest_dns_destinations()
+        ));
+    }
     prerouting.extend(state.instances.iter().flat_map(|instance| {
         let tap = tap.clone();
         instance.ports.iter().filter(|port| port.raw).map(move |port| {

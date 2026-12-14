@@ -6,8 +6,49 @@ use std::process::Command;
 use nft_render::egress::{egress_listing, egress_transaction, parse_egress, EgressBindings, EgressCounts};
 use nft_render::{
     parse_kernel_ruleset, render_ruleset, DeniedEgressPorts, DeniedTcpEgressPorts, FirewallState,
+    GUEST_DNS_RELAY,
 };
 use protocol::AppId;
+
+#[test]
+fn dns_redirect_keeps_original_nameservers_reachable_without_opening_forwarded_udp() {
+    if std::env::var("NIBRUNNER_INTEGRATION").as_deref() != Ok("1") {
+        return;
+    }
+    let output = Command::new("unshare")
+        .args([
+            "--mount-proc",
+            "-n",
+            "sh",
+            "-ec",
+            concat!(
+                include_str!("fixtures/port-egress-network.sh"),
+                include_str!("fixtures/dns-relay.sh"),
+            ),
+        ])
+        .env(
+            "RULES",
+            render_ruleset(&FirewallState {
+                dns_relay: true,
+                denied_udp_egress_ports: DeniedEgressPorts::parse(&["*"]).unwrap(),
+                ..Default::default()
+            }),
+        )
+        .env("RELAY", GUEST_DNS_RELAY.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let [echo, installed]: [String; 2] = serde_json::from_slice(&output.stdout).unwrap();
+    let expected = parse_kernel_ruleset(&echo).expect("nft echoed both address families");
+    assert_eq!(
+        parse_kernel_ruleset(&installed).as_deref(),
+        Some(expected.as_str())
+    );
+}
 
 #[test]
 fn tcp_egress_denies_existing_and_new_guest_flows_but_not_inbound_replies() {

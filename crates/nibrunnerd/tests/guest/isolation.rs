@@ -10,6 +10,9 @@ use nibrunnerd::test_support::machine::{RunningHost, Tenant};
 use protocol::InstanceState;
 use std::os::unix::fs::MetadataExt;
 
+#[path = "dns.rs"]
+mod dns;
+
 /// The tenant gives up after two seconds, so anything under this came back because a rule said
 /// no rather than because nothing was there.
 const REJECTED_WITHIN_MS: u128 = 1_500;
@@ -323,6 +326,7 @@ async fn an_existing_guest_is_disconnected_when_firewall_repair_fails_and_reconn
     assert!(client.get(&url).send().await.is_ok());
     let valid = nft_render::FirewallState {
         instances: nibrunnerd::domain::reconcile::network::forwarded_instances(&host.host).await,
+        dns_relay: host.host.config.egress.dns_relay,
         denied_egress_addresses_v4: host.host.config.egress.denied_addresses_v4.clone(),
         denied_egress_addresses_v6: host.host.config.egress.denied_addresses_v6.clone(),
         denied_tcp_egress_ports: host.host.config.egress.denied_tcp_egress_ports.clone(),

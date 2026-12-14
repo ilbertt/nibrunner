@@ -967,7 +967,10 @@ impl HostConfig {
                 checkpoint_config_file: PathBuf::from("/etc/zerofs/checkpoint.toml"),
                 checkpoint_cache_dir: PathBuf::from("/data/zerofs-checkpoint"),
             })),
-            egress: EgressConfig::default(),
+            egress: EgressConfig {
+                dns_relay: true,
+                ..EgressConfig::default()
+            },
             proxy: ProxyConfig {
                 http: Some(HttpListener {
                     fallback: Some(HttpFallback {
@@ -2752,6 +2755,22 @@ keep_mib_per_app = 64
                 assert!(validator.is_valid(&json));
                 assert_eq!(parsed(&written), config);
             }
+        }
+
+        #[test]
+        fn guest_dns_relay_is_opt_in_and_survives_config_roundtrip() {
+            let original = whole();
+            assert!(!parsed(&original).egress.dns_relay);
+            let enabled = original.replace(
+                "[network.egress]",
+                "[network]\ndns_relay = true\n\n[network.egress]",
+            );
+            let config = parsed(&enabled);
+            assert!(config.egress.dns_relay);
+            let written = config.to_toml();
+            assert_eq!(json(&written)["network"]["dns_relay"], true);
+            assert!(validator().is_valid(&json(&written)));
+            assert_eq!(parsed(&written), config);
         }
 
         #[test]

@@ -87,6 +87,7 @@ filetime = "0.2"
 spki = { version = "0.7", features = ["pem"] }
 const-oid = { version = "0.9", features = ["db"] }
 jsonwebtoken = { version = "11.1", default-features = false, features = ["rust_crypto", "use_pem"] }
+hickory-proto = "0.26.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink.workspace = true

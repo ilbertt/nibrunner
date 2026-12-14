@@ -9,7 +9,8 @@ pub const INSTANCE_CONFIG_IMAGE: &str = "config.squashfs";
 const RUNTIME_PREFIX: &str = "NIBRUN_";
 const TENANT_PREFIX: &str = "ENV_";
 
-const DNS_SERVERS: [&str; 2] = ["1.1.1.1", "1.0.0.1"];
+/// The public resolver addresses written to the guest's resolver configuration.
+pub const DNS_SERVERS: [&str; 2] = ["1.1.1.1", "1.0.0.1"];
 
 #[derive(Debug, Clone)]
 pub struct InstanceEnvContent<'a> {

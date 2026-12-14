@@ -11,6 +11,7 @@ name = "nft_render"
 path = "src/lib.rs"
 
 [dependencies]
+guest-contract.workspace = true
 protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

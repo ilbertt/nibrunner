@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use protocol::HostVersions;
+use tokio::sync::OnceCell;
 
 use crate::adapters::guest_measurements::VsockMeasurements;
+use crate::adapters::net::dns::Relay;
 use crate::controllers::activity_controller::ActivityController;
 use crate::controllers::converge_controller::ConvergeController;
 use crate::controllers::idle_controller::IdleController;
@@ -19,11 +21,16 @@ use crate::services::usage_service::HostUsage;
 pub struct LifecycleController {
     host: Arc<Host>,
     versions: HostVersions,
+    dns: OnceCell<Relay>,
 }
 
 impl LifecycleController {
     pub fn new(host: Arc<Host>, versions: HostVersions) -> Arc<Self> {
-        Arc::new(Self { host, versions })
+        Arc::new(Self {
+            host,
+            versions,
+            dns: OnceCell::new(),
+        })
     }
 
     pub async fn start(&self) -> std::io::Result<()> {
@@ -41,6 +48,17 @@ impl LifecycleController {
             }
         }
         crate::domain::reconcile::network::reclaim_stranded_taps(&self.host).await;
+        if self.host.config.egress.dns_relay {
+            self.dns.get_or_try_init(Relay::start).await.map_err(|error| {
+                std::io::Error::other(format!("the guest DNS relay could not start: {error}"))
+            })?;
+            crate::domain::reconcile::network::apply_network(&self.host).await;
+            if !self.host.state.snapshot().await.isolated {
+                return Err(std::io::Error::other(
+                    "the guest DNS firewall could not be verified",
+                ));
+            }
+        }
         crate::domain::reconcile::network::apply_activators(&self.host).await;
         crate::run::serve_proxy(&self.host).await?;
         crate::run::serve_metrics(&self.host);
