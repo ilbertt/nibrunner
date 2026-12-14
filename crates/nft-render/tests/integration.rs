@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::process::Command;
 
 use nft_render::egress::{egress_listing, egress_transaction, parse_egress, EgressBindings, EgressCounts};
-use nft_render::{parse_kernel_ruleset, render_ruleset, DeniedTcpEgressPorts, FirewallState};
+use nft_render::{
+    parse_kernel_ruleset, render_ruleset, DeniedEgressPorts, DeniedTcpEgressPorts, FirewallState,
+};
 use protocol::AppId;
 
 #[test]
@@ -24,7 +26,10 @@ fn tcp_egress_denies_existing_and_new_guest_flows_but_not_inbound_replies() {
             "-n",
             "sh",
             "-ec",
-            include_str!("fixtures/tcp-egress-traffic.sh"),
+            concat!(
+                include_str!("fixtures/port-egress-network.sh"),
+                include_str!("fixtures/tcp-egress-traffic.sh"),
+            ),
         ])
         .env("INITIAL", rules(&[]))
         .env("SELECTED", rules(&["08080", "8082-8084", "8083-8085"]))
@@ -51,6 +56,40 @@ fn tcp_egress_denies_existing_and_new_guest_flows_but_not_inbound_replies() {
             "nft's committed transaction and read-back must agree for HostFirewall"
         );
     }
+}
+
+#[test]
+fn udp_egress_denies_new_and_existing_guest_flows_but_not_tcp_host_udp_or_inbound_replies() {
+    if std::env::var("NIBRUNNER_INTEGRATION").as_deref() != Ok("1") {
+        return;
+    }
+    let rules = |entries: &[&str]| {
+        render_ruleset(&FirewallState {
+            denied_udp_egress_ports: DeniedEgressPorts::parse(entries).unwrap(),
+            ..Default::default()
+        })
+    };
+    let output = Command::new("unshare")
+        .args([
+            "--mount-proc",
+            "-n",
+            "sh",
+            "-ec",
+            concat!(
+                include_str!("fixtures/port-egress-network.sh"),
+                include_str!("fixtures/udp-egress-traffic.sh"),
+            ),
+        ])
+        .env("INITIAL", rules(&[]))
+        .env("SELECTED", rules(&["8080", "8082-8084"]))
+        .env("ALL_UDP", rules(&["*"]))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
