@@ -286,6 +286,7 @@ async fn the_isolation_ruleset_loads_into_the_kernel() {
         denied_egress_addresses_v4: vec!["10.43.0.0/16".into()],
         denied_egress_addresses_v6: vec!["2600:1f18:abcd::/56".into()],
         denied_tcp_egress_ports: nft_render::DeniedTcpEgressPorts::parse(&["25", "8000-8100"]).unwrap(),
+        ..Default::default()
     };
     firewall
         .apply(&state)

@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use nft_render::DeniedTcpEgressPorts;
+use nft_render::{DeniedEgressPorts, DeniedTcpEgressPorts};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,7 @@ pub struct EgressConfig {
     pub denied_addresses_v4: Vec<String>,
     pub denied_addresses_v6: Vec<String>,
     pub denied_tcp_egress_ports: DeniedTcpEgressPorts,
+    pub denied_udp_egress_ports: DeniedEgressPorts,
 }
 
 const CIDR_V4: &str = r"^\s*[0-9]{1,3}(\.[0-9]{1,3}){3}/\+?0*([0-9]|[12][0-9]|3[0-2])\s*$";
@@ -59,26 +60,46 @@ struct EgressFile {
     /// Optional destination-port policy for forwarded guest TCP.
     #[serde(skip_serializing_if = "Option::is_none")]
     tcp: Option<TcpFile>,
+    /// Optional destination-port policy for forwarded guest UDP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp: Option<UdpFile>,
 }
 
-const TCP_PORT_ENTRY: &str = concat!(
+const PORT_ENTRY: &str = concat!(
     r"^(?:\*|0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])",
     r"(?:-0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?)$"
 );
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "network.egress.tcp")]
-struct TcpFile {
-    /// Decimal port strings (1–65535), inclusive ascending ranges, or a sole `*` for all TCP.
-    /// Omit the list or use an empty array for no additional TCP restrictions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(
-        inner(pattern(TCP_PORT_ENTRY)),
-        extend("if" = { "contains": { "const": "*" } }, "then" = { "maxItems": 1 })
-    )]
-    denied_ports: Option<Vec<String>>,
+macro_rules! port_file {
+    ($name:ident, $schema:literal, $($description:literal),+) => {
+        #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        #[schemars(rename = $schema)]
+        struct $name {
+            $(#[doc = $description])+
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[schemars(
+                inner(pattern(PORT_ENTRY)),
+                extend("if" = { "contains": { "const": "*" } }, "then" = { "maxItems": 1 })
+            )]
+            denied_ports: Option<Vec<String>>,
+        }
+    };
 }
+
+port_file!(
+    TcpFile,
+    "network.egress.tcp",
+    "Decimal port strings (1–65535), inclusive ascending ranges, or a sole `*` for all TCP.",
+    "Omit the list or use an empty array for no additional TCP restrictions."
+);
+port_file!(
+    UdpFile,
+    "network.egress.udp",
+    "Decimal port strings (1–65535), inclusive ascending ranges, or a sole `*` for all UDP.",
+    "Omit the list or use an empty array for no additional UDP restrictions.",
+    "Denying all UDP (or ports 53 and 443) can interrupt guest DNS and QUIC/HTTP/3, respectively."
+);
 
 impl NetworkFile {
     pub(super) fn parse(&self) -> Result<EgressConfig, ConfigError> {
@@ -105,6 +126,19 @@ impl NetworkFile {
                     format!("a valid TCP port list: {error}"),
                 )
             })?,
+            denied_udp_egress_ports: DeniedEgressPorts::parse(
+                egress
+                    .udp
+                    .as_ref()
+                    .and_then(|udp| udp.denied_ports.as_deref())
+                    .unwrap_or_default(),
+            )
+            .map_err(|error| {
+                ConfigError::invalid(
+                    "network.egress.udp.denied_ports",
+                    format!("a valid UDP port list: {error}"),
+                )
+            })?,
         })
     }
 
@@ -115,6 +149,9 @@ impl NetworkFile {
                 denied_addresses_v6: Some(egress.denied_addresses_v6.clone()),
                 tcp: Some(TcpFile {
                     denied_ports: Some(egress.denied_tcp_egress_ports.to_entries()),
+                }),
+                udp: Some(UdpFile {
+                    denied_ports: Some(egress.denied_udp_egress_ports.to_entries()),
                 }),
             }),
             denied_egress_addresses_v4: None,

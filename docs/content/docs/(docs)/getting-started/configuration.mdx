@@ -125,6 +125,22 @@ list, or setting `denied_ports = []`, adds no TCP restrictions. This policy does
 UDP, inbound connections, or guest replies to those connections. Changing the policy can also
 block traffic on existing outbound TCP connections.
 
+To deny forwarded UDP traffic from guests by destination port, set
+[`network.egress.udp.denied_ports`](/docs/reference/config#networkegressudp-denied_ports):
+
+```toml
+[network.egress.udp]
+denied_ports = ["443"]
+```
+
+UDP uses the same port, inclusive range, and sole wildcard syntax as TCP. Omitting the table or
+list, or setting `denied_ports = []`, adds no UDP restrictions. The rules apply to IPv4 and IPv6,
+including existing outbound flows, and do not block tracked guest replies to inbound traffic.
+They do not change TCP or override destination address restrictions.
+
+Blocking UDP port 53 can break guest DNS resolution. Blocking UDP port 443 can prevent
+QUIC/HTTP/3 connections. Blocking all UDP with `["*"]` can affect both.
+
 ## Cron policy
 
 `[cron]` sets the policy for every app on the host:

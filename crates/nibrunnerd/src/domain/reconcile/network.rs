@@ -48,6 +48,7 @@ pub async fn apply_network(host: &Host) {
         denied_egress_addresses_v4: host.config.egress.denied_addresses_v4.clone(),
         denied_egress_addresses_v6: host.config.egress.denied_addresses_v6.clone(),
         denied_tcp_egress_ports: host.config.egress.denied_tcp_egress_ports.clone(),
+        denied_udp_egress_ports: host.config.egress.denied_udp_egress_ports.clone(),
     };
     match host.firewall.apply(&state).await {
         Ok(()) => host.state.modify(|snapshot| snapshot.isolated = true).await,

@@ -5,7 +5,11 @@ use thiserror::Error;
 
 /// A normalized policy for TCP destination ports on forwarded guest egress.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DeniedTcpEgressPorts(PortSelection);
+pub struct DeniedTcpEgressPorts(DeniedEgressPorts);
+
+/// A normalized selection of destination ports for one transport on forwarded guest egress.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeniedEgressPorts(PortSelection);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PortSelection {
@@ -50,11 +54,43 @@ impl DeniedTcpEgressPorts {
     /// # Errors
     /// Rejects malformed ports or ranges, and a wildcard accompanied by any other entry.
     pub fn parse(entries: &[impl AsRef<str>]) -> Result<Self, TcpEgressPortsError> {
+        DeniedEgressPorts::parse(entries)
+            .map(Self)
+            .map_err(|error| match error {
+                EgressPortsError::WildcardMustBeAlone => TcpEgressPortsError::WildcardMustBeAlone,
+                EgressPortsError::InvalidEntry(entry) => TcpEgressPortsError::InvalidEntry(entry),
+            })
+    }
+
+    /// Returns the canonical config entries: a sole wildcard or sorted, disjoint port spans.
+    pub fn to_entries(&self) -> Vec<String> {
+        self.0.to_entries()
+    }
+
+    pub(crate) fn matches(&self) -> impl Iterator<Item = String> + '_ {
+        self.0.matches("tcp")
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum EgressPortsError {
+    #[error("the egress port wildcard \"*\" must be the only entry")]
+    WildcardMustBeAlone,
+    #[error("invalid egress port entry {0:?}; expected a port or ascending range within 1..=65535")]
+    InvalidEntry(String),
+}
+
+impl DeniedEgressPorts {
+    /// Parses decimal ports, inclusive `first-last` ranges, or a sole `*`. An empty list denies nothing.
+    ///
+    /// # Errors
+    /// Rejects malformed ports or ranges, and a wildcard accompanied by any other entry.
+    pub fn parse(entries: &[impl AsRef<str>]) -> Result<Self, EgressPortsError> {
         if entries.iter().any(|entry| entry.as_ref() == "*") {
             return if entries.len() == 1 {
                 Ok(Self(PortSelection::All))
             } else {
-                Err(TcpEgressPortsError::WildcardMustBeAlone)
+                Err(EgressPortsError::WildcardMustBeAlone)
             };
         }
 
@@ -62,7 +98,7 @@ impl DeniedTcpEgressPorts {
             .iter()
             .map(|entry| {
                 let entry = entry.as_ref();
-                parse_span(entry).ok_or_else(|| TcpEgressPortsError::InvalidEntry(entry.to_owned()))
+                parse_span(entry).ok_or_else(|| EgressPortsError::InvalidEntry(entry.to_owned()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         spans.sort_unstable();
@@ -87,13 +123,13 @@ impl DeniedTcpEgressPorts {
         }
     }
 
-    pub(crate) fn matches(&self) -> impl Iterator<Item = String> + '_ {
+    pub(crate) fn matches(&self, transport: &'static str) -> impl Iterator<Item = String> + '_ {
         let (all, spans) = match &self.0 {
-            PortSelection::All => (Some("meta l4proto tcp".to_owned()), &[][..]),
+            PortSelection::All => (Some(format!("meta l4proto {transport}")), &[][..]),
             PortSelection::Listed(spans) => (None, spans.as_slice()),
         };
         all.into_iter()
-            .chain(spans.iter().map(|span| format!("tcp dport {span}")))
+            .chain(spans.iter().map(move |span| format!("{transport} dport {span}")))
     }
 }
 

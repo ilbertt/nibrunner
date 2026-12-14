@@ -65,6 +65,9 @@ denied_addresses_v6 = []
 [network.egress.tcp]
 denied_ports = []
 
+[network.egress.udp]
+denied_ports = []
+
 [proxy.http]
 listen_address = "0.0.0.0"
 port = 443

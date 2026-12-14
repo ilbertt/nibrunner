@@ -2480,7 +2480,7 @@ checkpoint_cache_dir = "/data/zerofs-checkpoint"
             document(
                 &[],
                 &bound(
-                    "\n[network.egress.tcp]\ndenied_ports = []\n\n[proxy.http]\nport = 80\n\n[metrics]\noutbound_monitoring = false\nport = 9100\nlisten_address = \"127.0.0.1\"\n\n[logs]\nkeep_mib_per_app = 256\n"
+                    "\n[network.egress.tcp]\ndenied_ports = []\n\n[network.egress.udp]\ndenied_ports = []\n\n[proxy.http]\nport = 80\n\n[metrics]\noutbound_monitoring = false\nport = 9100\nlisten_address = \"127.0.0.1\"\n\n[logs]\nkeep_mib_per_app = 256\n"
                 )
             )
         );
@@ -2745,7 +2745,8 @@ keep_mib_per_app = 64
                     serde_json::json!({ "egress": {
                         "denied_addresses_v4": ["172.31.0.0/16"],
                         "denied_addresses_v6": ["fd00::/8"],
-                        "tcp": { "denied_ports": [] }
+                        "tcp": { "denied_ports": [] },
+                        "udp": { "denied_ports": [] }
                     } })
                 );
                 assert!(validator.is_valid(&json));
@@ -2799,6 +2800,50 @@ keep_mib_per_app = 64
                 Err(ConfigError::Malformed { .. })
             ));
             assert!(!validator.is_valid(&json(&numeric)));
+        }
+
+        #[test]
+        fn udp_egress_ports_are_opt_in_and_roundtrip_as_a_canonical_policy_separate_from_tcp() {
+            let validator = validator();
+            for (extra, expected) in [
+                ("", &[][..]),
+                ("[network.egress.udp]\n", &[][..]),
+                ("[network.egress.udp]\ndenied_ports = []\n", &[][..]),
+                (
+                    "[network.egress.udp]\ndenied_ports = [\"443-445\", \"053\", \"444-446\"]\n",
+                    &["53", "443-446"][..],
+                ),
+                ("[network.egress.udp]\ndenied_ports = [\"*\"]\n", &["*"][..]),
+            ] {
+                let text = document(&[], extra);
+                assert!(validator.is_valid(&json(&text)), "{extra}");
+                let config = parsed(&text);
+                assert_eq!(config.egress.denied_udp_egress_ports.to_entries(), expected);
+                assert_eq!(config.egress.denied_tcp_egress_ports, Default::default());
+                let written = config.to_toml();
+                let encoded = json(&written);
+                assert_eq!(
+                    encoded["network"]["egress"]["udp"]["denied_ports"],
+                    serde_json::json!(expected)
+                );
+                assert!(validator.is_valid(&encoded));
+                assert_eq!(parsed(&written), config);
+            }
+        }
+
+        #[test]
+        fn udp_egress_refuses_a_mixed_wildcard_and_invalid_port_spans() {
+            let validator = validator();
+            for (list, schema_catches_it) in
+                [("[\"*\", \"53\"]", true), ("[\"0\"]", true), ("[\"9-8\"]", false)]
+            {
+                let text = document(&[], &format!("[network.egress.udp]\ndenied_ports = {list}\n"));
+                assert!(
+                    refused(&text).contains("network.egress.udp.denied_ports"),
+                    "{list}"
+                );
+                assert_eq!(!validator.is_valid(&json(&text)), schema_catches_it, "{list}");
+            }
         }
 
         #[test]

@@ -1,7 +1,7 @@
 use protocol::{AppId, GuestPort, HostPort, Ipv4Address};
 
 use crate::slot::{GUEST_NETWORK_CIDR, TAP_NAME_PREFIX};
-use crate::DeniedTcpEgressPorts;
+use crate::{DeniedEgressPorts, DeniedTcpEgressPorts};
 
 pub const NFTABLES_TABLE: &str = "nibrun";
 
@@ -77,6 +77,7 @@ pub struct FirewallState {
     pub denied_egress_addresses_v4: Vec<String>,
     pub denied_egress_addresses_v6: Vec<String>,
     pub denied_tcp_egress_ports: DeniedTcpEgressPorts,
+    pub denied_udp_egress_ports: DeniedEgressPorts,
 }
 
 fn tap_match() -> String {
@@ -232,6 +233,16 @@ fn denied_tcp_egress_rules<'a>(
     })
 }
 
+fn denied_udp_egress_rules<'a>(
+    tap: &'a str,
+    ports: &'a DeniedEgressPorts,
+) -> impl Iterator<Item = String> + 'a {
+    // After the tracked-reply exception, a direction match would let untracked UDP past the deny.
+    ports.matches("udp").map(move |port_match| {
+        format!("iifname {tap} {port_match} {DENY} comment \"denied UDP egress port\"")
+    })
+}
+
 fn forward_chain_v4(state: &FirewallState) -> Vec<String> {
     let tap = tap_match();
     let mut rules = vec!["type filter hook forward priority filter; policy accept;".to_string()];
@@ -252,8 +263,9 @@ fn forward_chain_v4(state: &FirewallState) -> Vec<String> {
             )
         })
     }));
+    rules.push("ct direction reply ct state established,related accept".to_string());
+    rules.extend(denied_udp_egress_rules(&tap, &state.denied_udp_egress_ports));
     rules.extend([
-        "ct direction reply ct state established,related accept".to_string(),
         format!("iifname {tap} ip daddr {INSTANCE_METADATA_ADDRESS_V4} {DENY} comment \"instance metadata endpoint\""),
         format!("iifname {tap} oifname {tap} {DENY} comment \"guest to guest\""),
         format!("iifname {tap} ip daddr {GUEST_NETWORK_CIDR} {DENY} comment \"guest to guest\""),
@@ -286,8 +298,9 @@ fn forward_chain_v6(state: &FirewallState) -> Vec<String> {
         &state.denied_egress_addresses_v6,
     ));
     rules.extend(denied_tcp_egress_rules(&tap, &state.denied_tcp_egress_ports));
+    rules.push("ct direction reply ct state established,related accept".to_string());
+    rules.extend(denied_udp_egress_rules(&tap, &state.denied_udp_egress_ports));
     rules.extend([
-        "ct direction reply ct state established,related accept".to_string(),
         format!("iifname {tap} ip6 daddr {INSTANCE_METADATA_ADDRESS_V6} {DENY} comment \"instance metadata endpoint\""),
         format!("iifname {tap} oifname {tap} {DENY} comment \"guest to guest\""),
     ]);
@@ -399,7 +412,7 @@ mod tests {
             instances,
             denied_egress_addresses_v4: v4.iter().map(|s| s.to_string()).collect(),
             denied_egress_addresses_v6: v6.iter().map(|s| s.to_string()).collect(),
-            denied_tcp_egress_ports: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -553,6 +566,39 @@ mod tests {
             assert!(chain[0].starts_with("type filter hook forward"));
             assert_eq!(chain[1], "ct direction reply ct state established,related accept");
             assert!(!ruleset.contains("denied egress"));
+        }
+    }
+
+    #[test]
+    fn udp_egress_denies_only_add_guest_tap_rejects_after_the_reply_exception_in_both_families() {
+        let mut firewall = state(vec![with_ssh()], &["192.0.2.0/24"], &["2001:db8::/32"]);
+        firewall.denied_tcp_egress_ports = DeniedTcpEgressPorts::parse(&["25"]).unwrap();
+        let baseline = render_ruleset(&firewall);
+        for (entries, selectors) in [
+            (&[][..], &[][..]),
+            (&["53", "443-445"][..], &["udp dport 53", "udp dport 443-445"][..]),
+            (&["*"][..], &["meta l4proto udp"][..]),
+        ] {
+            firewall.denied_udp_egress_ports = DeniedEgressPorts::parse(entries).unwrap();
+            let ruleset = render_ruleset(&firewall);
+            let mut expected = Vec::new();
+            let mut in_forward = false;
+            for line in baseline.lines() {
+                expected.push(line.to_owned());
+                match line.trim() {
+                    "chain forward {" => in_forward = true,
+                    "}" => in_forward = false,
+                    "ct direction reply ct state established,related accept" if in_forward => {
+                        expected.extend(selectors.iter().map(|selector| {
+                            format!(
+                                "    iifname \"nbr*\" {selector} reject comment \"denied UDP egress port\""
+                            )
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(ruleset, format!("{}\n", expected.join("\n")));
         }
     }
 
