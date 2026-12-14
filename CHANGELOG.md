@@ -1,5 +1,17 @@
 # Changelog
 
+## [2026.12.1] - 2026-12-14
+
+### Features
+
+- Deny forwarded guest UDP egress by destination port (#411)
+- Deny forwarded guest TCP egress by destination port (#410)
+- **Breaking:** Require explicit network egress configuration (#409)
+
+### Maintenance
+
+- Cover UDP egress with Linux packet flows (#412)
+
 ## [2026.12.0] - 2026-12-01
 
 ### Fixes
