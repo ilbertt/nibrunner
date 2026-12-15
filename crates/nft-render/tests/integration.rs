@@ -11,7 +11,16 @@ use nft_render::{
 use protocol::AppId;
 
 #[test]
+fn standard_dns_uses_the_host_relay_without_an_egress_policy() {
+    check_dns_relay(&[]);
+}
+
+#[test]
 fn dns_redirect_keeps_original_nameservers_reachable_without_opening_forwarded_udp() {
+    check_dns_relay(&["*"]);
+}
+
+fn check_dns_relay(denied_ports: &[&str]) {
     if std::env::var("NIBRUNNER_INTEGRATION").as_deref() != Ok("1") {
         return;
     }
@@ -29,11 +38,11 @@ fn dns_redirect_keeps_original_nameservers_reachable_without_opening_forwarded_u
         .env(
             "RULES",
             render_ruleset(&FirewallState {
-                dns_relay: true,
-                denied_udp_egress_ports: DeniedEgressPorts::parse(&["*"]).unwrap(),
+                denied_udp_egress_ports: DeniedEgressPorts::parse(denied_ports).unwrap(),
                 ..Default::default()
             }),
         )
+        .env("DENY_ALL_UDP", if denied_ports == ["*"] { "1" } else { "0" })
         .env("RELAY", GUEST_DNS_RELAY.to_string())
         .output()
         .unwrap();

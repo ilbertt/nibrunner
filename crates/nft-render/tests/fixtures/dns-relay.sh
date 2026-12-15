@@ -63,8 +63,10 @@ with open("/proc/self/ns/net", "rb") as router, open(f"/run/netns/{sys.argv[1]}"
                 else:
                     raise AssertionError(f"{destination} was not rejected")
 
-        denied(("203.0.113.2", 53))
-        denied(("1.1.1.1", 54))
+        if os.environ["DENY_ALL_UDP"] == "1":
+            denied(("203.0.113.2", 53))
+            denied(("1.1.1.1", 54))
+            denied(("2001:db8:2::2", 53), family=socket.AF_INET6)
         denied(("10.201.0.1", 1053))
         # A guest may route loopback to itself; in either case the host listener must not see it.
         with endpoint(socket.SOCK_DGRAM, guest) as direct:
@@ -75,7 +77,6 @@ with open("/proc/self/ns/net", "rb") as router, open(f"/run/netns/{sys.argv[1]}"
                 pass
             else:
                 raise AssertionError("an unredirected packet reached the host relay")
-        denied(("2001:db8:2::2", 53), family=socket.AF_INET6)
         with endpoint(socket.SOCK_DGRAM, guest) as spoofed:
             spoofed.bind(("10.201.0.6", 0))
             spoofed.sendto(b"not this TAP's guest", ("1.1.1.1", 53))

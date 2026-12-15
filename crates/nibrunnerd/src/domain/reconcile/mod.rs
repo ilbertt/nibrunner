@@ -564,9 +564,9 @@ mod tests {
             .collect()
     }
 
-    /// Whether a ruleset carries a host port to any guest at all; this host holds one app.
-    fn forwards_the_guest(ruleset: &str) -> bool {
-        ruleset.contains("dnat to")
+    fn forwards_the_guest(ruleset: &str, guest: &protocol::Ipv4Address) -> bool {
+        let destination = format!(" dnat to {guest}:");
+        ruleset.lines().any(|rule| rule.contains(&destination))
     }
 
     #[tokio::test]
@@ -577,12 +577,12 @@ mod tests {
             .expect("nothing else holds this host yet")
             .vms = held.clone();
         host.vms = spy;
-        host.slot_for(&app_id()).await.unwrap();
+        let slot = host.slot_for(&app_id()).await.unwrap();
         host.state
             .put_record(instance_record(|record| record.on_request = true))
             .await;
         network::apply_network(&host).await;
-        assert!(forwards_the_guest(&rulesets_loaded(&host)[0]));
+        assert!(forwards_the_guest(&rulesets_loaded(&host)[0], &slot.guest_ipv4));
 
         let sleeping = tokio::spawn({
             let host = host.arc().clone();
@@ -600,7 +600,7 @@ mod tests {
             "the ruleset was loaded again before the microVM was asked to sleep"
         );
         assert!(
-            !forwards_the_guest(&loaded[1]),
+            !forwards_the_guest(&loaded[1], &slot.guest_ipv4),
             "the guest is about to be paused and its port still points at it"
         );
 
@@ -626,7 +626,7 @@ mod tests {
             VmError::Host("the snapshot could not be written".into()),
         ] {
             let host = test_host().await;
-            host.slot_for(&app_id()).await.unwrap();
+            let slot = host.slot_for(&app_id()).await.unwrap();
             host.vms.refuse_sleep(error.clone());
             host.state
                 .put_record(instance_record(|record| record.on_request = true))
@@ -642,9 +642,9 @@ mod tests {
                 3,
                 "taken for the sleep and given back after {error:?}"
             );
-            assert!(!forwards_the_guest(&loaded[1]));
+            assert!(!forwards_the_guest(&loaded[1], &slot.guest_ipv4));
             assert!(
-                forwards_the_guest(&loaded[2]),
+                forwards_the_guest(&loaded[2], &slot.guest_ipv4),
                 "a guest left up after {error:?} is unreachable without its port"
             );
             assert!(!host.state.snapshot().await.snapshotting.contains(&app_id()));

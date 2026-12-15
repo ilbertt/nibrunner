@@ -264,10 +264,6 @@
             "pattern": "^\\s*[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*/\\+?0*([0-9]{1,2}|1[01][0-9]|12[0-8])\\s*$"
           }
         },
-        "dns_relay": {
-          "description": "Relay DNS to the public nameservers already configured in guests, even when forwarded UDP is denied.",
-          "type": "boolean"
-        },
         "egress": {
           "$ref": "#/$defs/network.egress"
         }
@@ -372,7 +368,7 @@
       "type": "object",
       "properties": {
         "denied_ports": {
-          "description": "Decimal port strings (1–65535), inclusive ascending ranges, or a sole `*` for all UDP.\nOmit the list or use an empty array for no additional UDP restrictions.\nWith the DNS relay off, denying UDP port 53 interrupts guest DNS. Denying UDP port 443 can interrupt QUIC/HTTP/3.",
+          "description": "Decimal port strings (1–65535), inclusive ascending ranges, or a sole `*` for all UDP.\nOmit the list or use an empty array for no additional UDP restrictions.\nThe host relays standard guest DNS separately. Denying UDP port 443 can interrupt QUIC/HTTP/3.",
           "type": "array",
           "if": {
             "contains": {

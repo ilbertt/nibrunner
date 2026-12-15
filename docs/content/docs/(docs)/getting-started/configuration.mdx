@@ -138,31 +138,22 @@ list, or setting `denied_ports = []`, adds no UDP restrictions. The rules apply 
 including existing outbound flows, and do not block tracked guest replies to inbound traffic.
 They do not change TCP or override destination address restrictions.
 
-To keep guest DNS working when forwarded UDP is blocked, enable the host's DNS relay:
+Standard guest DNS works even when all forwarded UDP is denied:
 
 ```toml
-[network]
-dns_relay = true
-
-[network.egress]
-denied_addresses_v4 = []
-denied_addresses_v6 = []
-
 [network.egress.udp]
 denied_ports = ["*"]
 ```
 
-Keep any existing CIDR denies when adding this setting. The relay is off unless enabled.
-It intercepts TCP and UDP port 53 only for the two public nameservers Nibrunner already
-configures in guests (`1.1.1.1` and `1.0.0.1`). The host sends ordinary DNS queries to those
-resolvers over TCP. These relayed queries are host traffic and are not subject to forwarded
-egress denies. Other destinations still follow the normal firewall rules. The host needs to
-reach those resolvers on TCP port 53 and have `127.0.0.55:1053` free on TCP and UDP.
+The host always relays TCP and UDP port 53 traffic to the two Cloudflare nameservers configured
+in guests (`1.1.1.1` and `1.0.0.1`). It sends queries upstream using unencrypted DNS over TCP.
+The host must be able to reach at least one of those addresses on TCP port 53 for guest DNS
+to work. The daemon requires `127.0.0.55:1053` to be free on both TCP and UDP at startup.
 
 The guest's nameserver addresses do not change, so running guests and guests restored from
-snapshots can use the relay on their next new DNS flow without a guest image change. DNS
-directed at other resolvers and UDP protocols such as QUIC/HTTP/3 are still affected by the
-forwarded rules.
+snapshots can use the relay on their next new DNS flow without a guest image change. Relayed
+queries are host traffic and are not subject to forwarded egress denies. Other traffic,
+including DNS to other resolvers and QUIC/HTTP/3, still follows the normal firewall rules.
 
 ## Cron policy
 

@@ -78,7 +78,6 @@ pub struct ForwardedInstance {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FirewallState {
     pub instances: Vec<ForwardedInstance>,
-    pub dns_relay: bool,
     pub denied_egress_addresses_v4: Vec<String>,
     pub denied_egress_addresses_v6: Vec<String>,
     pub denied_tcp_egress_ports: DeniedTcpEgressPorts,
@@ -137,7 +136,7 @@ pub fn render_ruleset(state: &FirewallState) -> String {
     let mut v4_body = counter_objects(state);
     v4_body.extend(forward_chain_v4(state));
     v4_body.push(String::new());
-    v4_body.extend(input_chain_v4(state.dns_relay));
+    v4_body.extend(input_chain_v4());
     v4_body.push(String::new());
     v4_body.extend(nat_chains_v4(state));
     v4_body.push(String::new());
@@ -297,29 +296,27 @@ fn guest_dns_destinations() -> String {
     set(&servers)
 }
 
-fn input_chain_v4(dns_relay: bool) -> Vec<String> {
+fn input_chain_v4() -> Vec<String> {
     let tap = tap_match();
-    let mut rules = vec!["type filter hook input priority filter; policy accept;".to_string()];
-    if dns_relay {
-        let endpoint = format!(
-            "ip daddr {} meta l4proto {{ tcp, udp }} th dport {}",
-            GUEST_DNS_RELAY.ip(),
-            GUEST_DNS_RELAY.port()
-        );
-        rules.extend([
+    let endpoint = format!(
+        "ip daddr {} meta l4proto {{ tcp, udp }} th dport {}",
+        GUEST_DNS_RELAY.ip(),
+        GUEST_DNS_RELAY.port()
+    );
+    chain(
+        "input {",
+        &[
+            "type filter hook input priority filter; policy accept;".to_string(),
             format!(
                 "{} {endpoint} ct status dnat ct direction original ct original ip daddr {} ct original proto-dst 53 accept",
                 guest_dns_source(),
                 guest_dns_destinations()
             ),
             format!("iifname != \"lo\" {endpoint} {DENY}"),
-        ]);
-    }
-    rules.extend([
-        format!("iifname {tap} ct direction reply ct state established,related accept"),
-        format!("iifname {tap} {DENY} comment \"guest to host\""),
-    ]);
-    chain("input {", &rules)
+            format!("iifname {tap} ct direction reply ct state established,related accept"),
+            format!("iifname {tap} {DENY} comment \"guest to host\""),
+        ],
+    )
 }
 
 fn forward_chain_v6(state: &FirewallState) -> Vec<String> {
@@ -358,14 +355,14 @@ fn input_chain_v6() -> Vec<String> {
 
 fn nat_chains_v4(state: &FirewallState) -> Vec<String> {
     let tap = tap_match();
-    let mut prerouting = vec!["type nat hook prerouting priority dstnat; policy accept;".to_string()];
-    if state.dns_relay {
-        prerouting.push(format!(
+    let mut prerouting = vec![
+        "type nat hook prerouting priority dstnat; policy accept;".to_string(),
+        format!(
             "{} ip daddr {} meta l4proto {{ tcp, udp }} th dport 53 dnat to {GUEST_DNS_RELAY}",
             guest_dns_source(),
             guest_dns_destinations()
-        ));
-    }
+        ),
+    ];
     prerouting.extend(state.instances.iter().flat_map(|instance| {
         let tap = tap.clone();
         instance.ports.iter().filter(|port| port.raw).map(move |port| {
@@ -642,13 +639,22 @@ mod tests {
         }
     }
 
+    fn port_forwards(ruleset: &str) -> impl Iterator<Item = &str> {
+        let relay = GUEST_DNS_RELAY.to_string();
+        ruleset.lines().map(str::trim).filter(move |line| {
+            line.split_once(" dnat to ")
+                .is_some_and(|(_, destination)| destination != relay)
+        })
+    }
+
     #[test]
     fn forwarding_reaches_the_http_port_and_only_when_something_runs() {
         let ruleset = render_ruleset(&state(vec![instance()], &[], &[]));
-        assert!(ruleset
-            .lines()
+        assert!(port_forwards(&ruleset)
             .any(|l| l.contains("tcp dport 21000") && l.contains("dnat to 10.201.0.2:3000")));
-        assert!(!render_ruleset(&state(vec![], &[], &[])).contains("dnat to"));
+        assert!(port_forwards(&render_ruleset(&state(vec![], &[], &[])))
+            .next()
+            .is_none());
         assert!(ruleset.contains("ip saddr 10.201.0.0/16 oifname != \"nbr*\" masquerade"));
         let output = ruleset.lines().find(|l| l.contains("hook output")).unwrap();
         assert!(output.contains("priority -100"));
@@ -659,9 +665,8 @@ mod tests {
     #[test]
     fn nothing_but_the_forwarded_ports_are_dnatted_to_a_guest() {
         let ruleset = render_ruleset(&state(vec![instance()], &[], &[]));
-        assert_eq!(ruleset.lines().filter(|l| l.contains("dnat to")).count(), 1);
         assert!(
-            !ruleset.contains("udp"),
+            port_forwards(&ruleset).eq(["ip daddr 127.0.0.1 tcp dport 21000 dnat to 10.201.0.2:3000"]),
             "the HTTP port is the proxy's, and the proxy speaks tcp"
         );
     }
@@ -669,7 +674,7 @@ mod tests {
     #[test]
     fn a_raw_port_is_carried_whatever_arrives_on_it_and_the_http_port_is_not() {
         let ruleset = render_ruleset(&state(vec![with_ssh()], &[], &[]));
-        assert_eq!(ruleset.lines().filter(|l| l.contains("dnat to")).count(), 3);
+        assert_eq!(port_forwards(&ruleset).count(), 3);
         for chain in ["iifname != \"nbr*\"", "ip daddr 127.0.0.1"] {
             assert!(
                 ruleset.lines().map(str::trim).any(|l| l.starts_with(chain)

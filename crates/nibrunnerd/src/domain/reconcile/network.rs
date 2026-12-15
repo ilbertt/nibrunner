@@ -45,7 +45,6 @@ pub async fn forwarded_instances(host: &Host) -> Vec<ForwardedInstance> {
 pub async fn apply_network(host: &Host) {
     let state = FirewallState {
         instances: forwarded_instances(host).await,
-        dns_relay: host.config.egress.dns_relay,
         denied_egress_addresses_v4: host.config.egress.denied_addresses_v4.clone(),
         denied_egress_addresses_v6: host.config.egress.denied_addresses_v6.clone(),
         denied_tcp_egress_ports: host.config.egress.denied_tcp_egress_ports.clone(),

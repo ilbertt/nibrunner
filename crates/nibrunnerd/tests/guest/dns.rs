@@ -74,7 +74,6 @@ async fn respond(stream: &mut TcpStream, answer: Ipv4Addr) -> std::io::Result<()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_resolves_names_with_udp_blocked_before_and_after_snapshot_restore() {
     let Some(host) = crate::host_with(|config| {
-        config.egress.dns_relay = true;
         config.egress.denied_udp_egress_ports = nft_render::DeniedEgressPorts::parse(&["*"]).unwrap();
     })
     .await

@@ -48,16 +48,14 @@ impl LifecycleController {
             }
         }
         crate::domain::reconcile::network::reclaim_stranded_taps(&self.host).await;
-        if self.host.config.egress.dns_relay {
-            self.dns.get_or_try_init(Relay::start).await.map_err(|error| {
-                std::io::Error::other(format!("the guest DNS relay could not start: {error}"))
-            })?;
-            crate::domain::reconcile::network::apply_network(&self.host).await;
-            if !self.host.state.snapshot().await.isolated {
-                return Err(std::io::Error::other(
-                    "the guest DNS firewall could not be verified",
-                ));
-            }
+        self.dns.get_or_try_init(Relay::start).await.map_err(|error| {
+            std::io::Error::other(format!("the guest DNS relay could not start: {error}"))
+        })?;
+        crate::domain::reconcile::network::apply_network(&self.host).await;
+        if !self.host.state.snapshot().await.isolated {
+            return Err(std::io::Error::other(
+                "the guest DNS firewall could not be verified",
+            ));
         }
         crate::domain::reconcile::network::apply_activators(&self.host).await;
         crate::run::serve_proxy(&self.host).await?;
