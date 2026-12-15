@@ -1,5 +1,11 @@
 # Changelog
 
+## [2026.12.2] - 2026-12-15
+
+### Features
+
+- Keep guest DNS available when UDP egress is blocked (#414)
+
 ## [2026.12.1] - 2026-12-14
 
 ### Features
