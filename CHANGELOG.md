@@ -1,5 +1,11 @@
 # Changelog
 
+## [2026.12.3] - 2026-12-22
+
+### Features
+
+- **metrics:** Meter private guest sockets (#416)
+
 ## [2026.12.2] - 2026-12-15
 
 ### Features
