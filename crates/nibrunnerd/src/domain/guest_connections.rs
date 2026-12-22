@@ -6,6 +6,7 @@ use tokio::net::UnixStream;
 
 use crate::domain::filesystem::reader::guest_vsock_path;
 use crate::domain::guest_line;
+use crate::domain::metrics::guest_sockets::{ConnectOutcome, ConnectPhase, GuestSocketConnect};
 use crate::host::Host;
 use crate::state::GuestActivity;
 
@@ -74,6 +75,7 @@ async fn dial(
     app_id: &AppId,
     deployment_id: &DeploymentId,
     port: u32,
+    timing: &mut GuestSocketConnect<'_>,
 ) -> Result<GuestConnection, GuestConnectionError> {
     let (activity, idle) = {
         let _transition = host.state.transition(app_id).await;
@@ -83,10 +85,12 @@ async fn dial(
         (activity, idle)
     };
     if idle {
+        timing.begin(ConnectPhase::Wake);
         host.waker
             .wake(app_id)
             .await
             .map_err(|_| GuestConnectionError::WakeFailed)?;
+        timing.phase_succeeded();
     }
     let path = {
         let _transition = host.state.transition(app_id).await;
@@ -95,6 +99,7 @@ async fn dial(
         }
         guest_vsock_path(host, app_id)
     };
+    timing.begin(ConnectPhase::Vsock);
     let stream = crate::unix_socket::connect(&path)
         .await
         .map_err(|_| GuestConnectionError::Unreachable)?;
@@ -106,6 +111,7 @@ async fn dial(
         .await
         .ok_or(GuestConnectionError::TimedOut)?;
     guest_contract::vsock::read_connect_reply(&reply, port).map_err(|_| GuestConnectionError::Unreachable)?;
+    timing.phase_succeeded();
     {
         let _transition = host.state.transition(app_id).await;
         current(host, app_id, deployment_id).await?;
@@ -122,14 +128,30 @@ pub async fn connect(
     deployment_id: &DeploymentId,
     port: u32,
 ) -> Result<GuestConnection, GuestConnectionError> {
-    tokio::time::timeout(CONNECT_TIMEOUT, dial(host, app_id, deployment_id, port))
-        .await
-        .map_err(|_| GuestConnectionError::TimedOut)?
+    let mut timing = host.metrics.guest_sockets.service(port).connecting();
+    let result = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        dial(host, app_id, deployment_id, port, &mut timing),
+    )
+    .await
+    .unwrap_or(Err(GuestConnectionError::TimedOut));
+    timing.finish(match &result {
+        Ok(_) => ConnectOutcome::Ok,
+        Err(GuestConnectionError::TimedOut) => ConnectOutcome::Timeout,
+        Err(
+            GuestConnectionError::DeploymentChanged
+            | GuestConnectionError::Unavailable
+            | GuestConnectionError::WakeFailed
+            | GuestConnectionError::Unreachable,
+        ) => ConnectOutcome::Error,
+    });
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::metrics::guest_sockets::test_page;
     use crate::test_support::guest_connections::host as fixture;
     use crate::test_support::*;
     use std::sync::Arc;
@@ -222,6 +244,9 @@ mod tests {
             host.state.record(&app_id()).await.unwrap().state,
             InstanceState::Running
         );
+        assert!(test_page(&host.metrics.guest_sockets).contains(
+            "nibrunner_guest_socket_connect_seconds_count{service=\"other\",phase=\"wake\",outcome=\"ok\"} 1\n"
+        ));
         drop(connection);
         assert!(!host.state.has_guest_activity(&app_id()));
         guest.await.unwrap();
@@ -272,6 +297,9 @@ mod tests {
         connecting.abort();
         let _ = connecting.await;
         assert!(!host.state.has_guest_activity(&app_id()));
+        assert!(test_page(&host.metrics.guest_sockets).contains(
+            "nibrunner_guest_socket_connect_seconds_count{service=\"other\",phase=\"vsock\",outcome=\"cancelled\"} 1\n"
+        ));
         guest.abort();
     }
 }

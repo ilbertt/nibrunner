@@ -1,13 +1,17 @@
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{header, Method, Request, Response, StatusCode};
 use protocol::{AppId, DeploymentId};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::domain::guest_connections::{connect, GuestConnectionError};
 use crate::host::Host;
@@ -67,6 +71,34 @@ fn refused(error: &GuestConnectionError) -> StatusCode {
     }
 }
 
+struct MeteredWrites<'a, S> {
+    stream: S,
+    bytes: &'a AtomicU64,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for MeteredWrites<'_, S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredWrites<'_, S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let written = std::task::ready!(Pin::new(&mut this.stream).poll_write(cx, buf))?;
+        this.bytes.fetch_add(written as u64, Ordering::Relaxed);
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
 async fn answer(host: Arc<Host>, mut request: Request<Incoming>) -> Response<Full<Bytes>> {
     let wanted = match requested(&request) {
         Ok(wanted) => wanted,
@@ -82,8 +114,18 @@ async fn answer(host: Arc<Host>, mut request: Request<Incoming>) -> Response<Ful
     let upgraded = hyper::upgrade::on(&mut request);
     tokio::spawn(async move {
         if let Ok(upgraded) = upgraded.await {
-            let mut client = hyper_util::rt::TokioIo::new(upgraded);
-            let _ = tokio::io::copy_bidirectional(&mut client, guest.stream()).await;
+            let tunnel = host.metrics.guest_sockets.service(wanted.port).tunnel();
+            let mut client = MeteredWrites {
+                stream: hyper_util::rt::TokioIo::new(upgraded),
+                bytes: tunnel.guest_to_host_bytes(),
+            };
+            let mut guest = MeteredWrites {
+                stream: guest.stream(),
+                bytes: tunnel.to_guest_bytes(),
+            };
+            if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut guest).await {
+                tracing::debug!(%error, "guest socket relay ended with an I/O error");
+            }
         }
         host.state
             .mark_active(&wanted.app_id, crate::clock::now_ms())
@@ -124,6 +166,7 @@ pub async fn serve(host: &Arc<Host>, path: &Path) -> io::Result<tokio::task::Joi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::metrics::guest_sockets::{test_page, SQLITE_PORT};
     use crate::test_support::*;
     use hyper::Uri;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -189,7 +232,7 @@ mod tests {
         client
             .write_all(
                 format!(
-                    "CONNECT {}:{PORT} HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"{}\"\r\n\r\n",
+                    "CONNECT {}:{SQLITE_PORT} HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"{}\"\r\n\r\n",
                     app_id(),
                     deployment_id()
                 )
@@ -218,6 +261,17 @@ mod tests {
         let mut reply = [0; 5];
         wire.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"reply");
+        let metrics = &host.metrics.guest_sockets;
+        let page = test_page(metrics);
+        assert!(page.contains("nibrunner_guest_socket_tunnels_active{service=\"sqlite\"} 1\n"));
+        assert!(page.contains(
+            "nibrunner_guest_socket_relayed_bytes_total{service=\"sqlite\",direction=\"to_guest\"} 5\n"
+        ));
+        assert!(page.contains(
+            "nibrunner_guest_socket_relayed_bytes_total{service=\"sqlite\",direction=\"from_guest\"} 12\n"
+        ));
+        assert!(page.contains("nibrunner_guest_socket_connect_seconds_count{service=\"sqlite\",phase=\"total\",outcome=\"ok\"} 1\n"));
+        assert!(page.contains("nibrunner_guest_socket_connect_seconds_count{service=\"sqlite\",phase=\"vsock\",outcome=\"ok\"} 1\n"));
         drop(wire);
         guest.await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -227,6 +281,7 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(test_page(metrics).contains("nibrunner_guest_socket_tunnels_active{service=\"sqlite\"} 0\n"));
         server.abort();
     }
 }

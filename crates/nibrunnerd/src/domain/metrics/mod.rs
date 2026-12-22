@@ -1,6 +1,7 @@
 pub mod conntrack;
 pub mod converge;
 pub(crate) mod egress;
+pub(crate) mod guest_sockets;
 pub mod health;
 pub mod layers;
 pub mod passes;
@@ -30,6 +31,7 @@ use crate::state::HostSnapshot;
 #[derive(Debug, Default)]
 pub struct HostMetrics {
     pub proxy: ProxyMetrics,
+    pub(crate) guest_sockets: guest_sockets::GuestSocketMetrics,
     pub sleep_wake: SleepWakeMetrics,
     pub converge: ConvergeMetrics,
     pub passes: PassMetrics,
@@ -387,6 +389,7 @@ pub fn declared() -> Vec<&'static Metric> {
     [
         DECLARED,
         proxy::DECLARED,
+        guest_sockets::DECLARED,
         sleep_wake::DECLARED,
         passes::DECLARED,
         converge::DECLARED,
@@ -554,6 +557,7 @@ pub fn render(metrics: &HostMetrics, scrape: &Scrape<'_>) -> String {
     }
 
     proxy::render(&mut page, &metrics.proxy, snapshot);
+    guest_sockets::render(&mut page, &metrics.guest_sockets);
     sleep_wake::render(&mut page, &metrics.sleep_wake, snapshot);
     passes::render(&mut page, report, &metrics.passes, snapshot);
     converge::render(&mut page, report, &metrics.converge, &snapshot.deploys, now_ms);

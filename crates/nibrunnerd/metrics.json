@@ -171,6 +171,33 @@
     "name": "nibrunner_raw_port_bytes_total"
   },
   {
+    "help": "Private guest socket setup latency by service, phase and outcome. Total includes admission and validation; wake and vsock are recorded only when reached.",
+    "kind": "histogram",
+    "labels": [
+      "service",
+      "phase",
+      "outcome"
+    ],
+    "name": "nibrunner_guest_socket_connect_seconds"
+  },
+  {
+    "help": "Private guest socket tunnels currently relaying bytes, by service.",
+    "kind": "gauge",
+    "labels": [
+      "service"
+    ],
+    "name": "nibrunner_guest_socket_tunnels_active"
+  },
+  {
+    "help": "Bytes written to the destination by private guest socket tunnels, by service and direction. Excludes connection handshakes.",
+    "kind": "counter",
+    "labels": [
+      "service",
+      "direction"
+    ],
+    "name": "nibrunner_guest_socket_relayed_bytes_total"
+  },
+  {
     "help": "Successful restore clock handshakes by phase: connecting to the guest control port, waiting for its READY reply, and setting its clock and confirming tenant release.",
     "kind": "histogram",
     "labels": [
