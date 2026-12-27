@@ -195,6 +195,10 @@ impl InstanceRecord {
         self.state == InstanceState::Idle
     }
 
+    pub fn needs_wake(&self) -> bool {
+        self.is_idle() || self.is_activation_deferred()
+    }
+
     pub fn grace_inputs(&self, now_ms: i64) -> GraceInputs<'_> {
         GraceInputs {
             health_check: &self.health_check,

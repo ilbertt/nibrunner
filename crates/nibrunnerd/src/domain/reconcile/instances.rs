@@ -415,6 +415,7 @@ pub async fn wait_for_room(host: &Host, desired: &DesiredInstance, shortfall_mib
 enum BootReason {
     AppStart,
     HostRecovery,
+    SnapshotFallback(crate::state::GuestActivity),
 }
 
 #[derive(PartialEq, Eq)]
@@ -471,13 +472,6 @@ pub async fn start_instance(host: &Host, desired: &DesiredInstance) {
     } else {
         BootReason::AppStart
     };
-    let _starting = match groups::reserve(host, desired).await {
-        Ok(start) => start,
-        Err(error) => {
-            tracing::debug!(app_id = %desired.app_id, %error, "guest start deferred");
-            return;
-        }
-    };
     boot_instance(host, desired, reason).await;
 }
 
@@ -487,7 +481,7 @@ async fn boot_instance(host: &Host, desired: &DesiredInstance, reason: BootReaso
     let recovery_window = existing
         .as_ref()
         .filter(|record| {
-            matches!(reason, BootReason::HostRecovery)
+            !matches!(reason, BootReason::AppStart)
                 && record.deployment_id == desired.deployment_id
                 && record.start_attempts.attempts > 0
         })
@@ -554,6 +548,30 @@ async fn boot_instance(host: &Host, desired: &DesiredInstance, reason: BootReaso
         }
         return BootOutcome::NotStarted;
     }
+
+    let _starting = match reason {
+        BootReason::SnapshotFallback(start) => start,
+        BootReason::AppStart | BootReason::HostRecovery => match groups::reserve(host, desired).await {
+            Ok(start) => start,
+            Err(groups::Denial::Full) => {
+                if attempted.start_attempts == NO_START_ATTEMPTS
+                    && attempted.kvm_entry_retries == 0
+                    && attempted.last_start_failure.is_none()
+                    && attempted.started_at.is_none()
+                {
+                    attempted.state = InstanceState::Pending;
+                    attempted.pending_reason = Some(protocol::PendingReason::ActivationGroupFull);
+                    attempted.message = None;
+                    host.state.put_record(attempted).await;
+                }
+                return BootOutcome::NotStarted;
+            }
+            Err(error) => {
+                tracing::warn!(app_id = %desired.app_id, %error, "guest start deferred");
+                return BootOutcome::NotStarted;
+            }
+        },
+    };
 
     attempted.start_attempts = recovery_window.unwrap_or_else(|| {
         next_attempt_window(
@@ -721,7 +739,7 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
     if status.active {
         return Ok(WakeOutcome::AlreadyRunning);
     }
-    let _starting = groups::reserve(host, desired)
+    let starting = groups::reserve(host, desired)
         .await
         .map_err(|error| WakeRefusal::Failed {
             kind: if error == groups::Denial::Full {
@@ -786,7 +804,9 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
         }
         Err(VmError::SnapshotUnusable { reason }) => {
             tracing::info!(app_id = %desired.app_id, reason, "nothing to wake this app from; booting it instead");
-            if boot_instance(host, desired, BootReason::HostRecovery).await == BootOutcome::StartBusy {
+            if boot_instance(host, desired, BootReason::SnapshotFallback(starting)).await
+                == BootOutcome::StartBusy
+            {
                 return Err(WakeRefusal::Failed {
                     kind: WakeFailure::StartBusy,
                     reason: VmError::StartBusy.message(),

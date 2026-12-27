@@ -232,7 +232,7 @@ async fn list(
         host.state.mark_active(app_id, crate::clock::now_ms()).await;
         (
             activity,
-            record.is_idle() || host.state.is_snapshotting(app_id).await,
+            record.needs_wake() || host.state.is_snapshotting(app_id).await,
         )
     };
     if needs_wake {
@@ -586,13 +586,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_listing_waits_for_sleep_and_holds_activity_through_wake_and_read() {
+        listing_holds_activity_through_wake_and_read(|record| record.state = protocol::InstanceState::Idle)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_listing_wakes_a_capacity_deferred_deployment_and_holds_it_through_the_read() {
+        listing_holds_activity_through_wake_and_read(|record| {
+            record.state = protocol::InstanceState::Pending;
+            record.pending_reason = Some(protocol::PendingReason::ActivationGroupFull);
+        })
+        .await;
+    }
+
+    async fn listing_holds_activity_through_wake_and_read(set_wakeable: impl FnOnce(&mut InstanceRecord)) {
         use guest_contract::filesystem::{encode_request, GuestFilesystemRequest};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-        struct WakeSleeping(crate::state::SharedState);
+        struct WakeChecksActivity(crate::state::SharedState);
 
         #[async_trait::async_trait]
-        impl crate::ports::Waker for WakeSleeping {
+        impl crate::ports::Waker for WakeChecksActivity {
             async fn wake(&self, app_id: &AppId) -> Result<(), WakeRefusal> {
                 let _transition = self.0.transition(app_id).await;
                 assert!(self.0.has_guest_activity(app_id));
@@ -604,7 +618,7 @@ mod tests {
         }
 
         let (mut host, _directory, listener) = guest_connections::host().await;
-        Arc::get_mut(&mut host.host).unwrap().waker = Arc::new(WakeSleeping(host.state.clone()));
+        Arc::get_mut(&mut host.host).unwrap().waker = Arc::new(WakeChecksActivity(host.state.clone()));
         let id = app_id();
         let path = GuestPath::parse("/").unwrap();
         let transition = host.state.transition(&id).await;
@@ -612,9 +626,7 @@ mod tests {
         assert!(futures::poll!(listing.as_mut()).is_pending());
         assert!(!host.state.has_guest_activity(&id));
 
-        host.state
-            .update_record(&id, |record| record.state = protocol::InstanceState::Idle)
-            .await;
+        host.state.update_record(&id, set_wakeable).await;
         drop(transition);
         let mut guest = tokio::select! {
             result = &mut listing => panic!("the listing finished before the guest answered: {result:?}"),
@@ -639,6 +651,10 @@ mod tests {
             }
         };
 
+        assert_eq!(
+            host.state.record(&id).await.unwrap().state,
+            protocol::InstanceState::Running
+        );
         assert!(host.state.has_guest_activity(&id));
         assert!(futures::poll!(Box::pin(host.state.transition(&id)).as_mut()).is_ready());
         drop(listing);

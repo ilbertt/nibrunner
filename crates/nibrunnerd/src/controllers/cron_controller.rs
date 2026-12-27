@@ -203,23 +203,19 @@ impl CronController {
                 return None;
             }
             let record = host.state.record(&run.key.app_id).await?;
+            let needs_wake = record.needs_wake();
             if record.deployment_id != run.key.deployment_id
-                || (record.stop_requested && record.state != InstanceState::Idle)
+                || (record.stop_requested && !record.is_idle())
                 || !record.desired_running
-                || !matches!(
-                    record.state,
-                    InstanceState::Idle
-                        | InstanceState::Running
-                        | InstanceState::Starting
-                        | InstanceState::Unhealthy
-                )
+                || !(needs_wake
+                    || matches!(
+                        record.state,
+                        InstanceState::Running | InstanceState::Starting | InstanceState::Unhealthy
+                    ))
             {
                 return None;
             }
-            (
-                host.state.guest_activity(&run.key.app_id),
-                record.state == InstanceState::Idle,
-            )
+            (host.state.guest_activity(&run.key.app_id), needs_wake)
         };
         if needs_wake && !Self::wake_when_available(host, registry, run, expected).await {
             return None;
@@ -725,6 +721,25 @@ mod tests {
 
     #[tokio::test]
     async fn guest_activity_is_pinned_before_a_wake_and_released_after_execution_failure() {
+        guest_activity_is_pinned_through_wake(|record| {
+            record.state = InstanceState::Idle;
+            record.stop_requested = true;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cron_wakes_a_capacity_deferred_deployment_and_holds_it_through_the_attempt() {
+        guest_activity_is_pinned_through_wake(|record| {
+            record.state = InstanceState::Pending;
+            record.pending_reason = Some(protocol::PendingReason::ActivationGroupFull);
+        })
+        .await;
+    }
+
+    async fn guest_activity_is_pinned_through_wake(
+        set_wakeable: impl FnOnce(&mut crate::domain::report::InstanceRecord),
+    ) {
         let mut host = named_host().await;
         host.cache.lock().await.accept(desired_state(|state| {
             state.instances = vec![desired_instance(|instance| {
@@ -733,9 +748,8 @@ mod tests {
         }));
         host.state
             .update_record(&app_id(), |record| {
-                record.state = InstanceState::Idle;
                 record.started_at = None;
-                record.stop_requested = true;
+                set_wakeable(record);
             })
             .await;
         let called = Arc::new(AtomicBool::new(false));

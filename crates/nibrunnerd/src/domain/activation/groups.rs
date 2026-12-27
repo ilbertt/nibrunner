@@ -177,6 +177,73 @@ mod tests {
         assert_eq!(reserve(&host, &b).await.err(), Some(Denial::Full));
     }
 
+    #[tokio::test]
+    async fn a_deferred_first_start_is_routable_and_unvalidated_until_it_can_boot() {
+        use crate::domain::backoff::NO_START_ATTEMPTS;
+        use crate::domain::reconcile::instances::{resume_instance, start_instance};
+        use crate::domain::report::routes::renderable_routes;
+        use crate::ports::{VmCall, VmError, WakeFailure, WakeOutcome, WakeRefusal};
+
+        let host = test_host().await;
+        let mut a = member("app-1");
+        a.hostnames = vec![app_hostname()];
+        let b = member("b");
+        configure(&host, 1, &[&a, &b]).await;
+        let occupied = reserve(&host, &b).await.unwrap();
+        host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
+        for _ in 0..2 {
+            start_instance(&host, &a).await;
+            let record = host.state.record(&a.app_id).await.unwrap();
+            assert!(record.is_activation_deferred());
+            assert_eq!(record.start_attempts, NO_START_ATTEMPTS);
+            assert!(record.validated_at.is_none());
+            assert!(record.converged_at.is_none());
+            assert_eq!(renderable_routes(&[record]).len(), 1);
+        }
+        assert!(matches!(
+            resume_instance(&host, &a).await,
+            Err(WakeRefusal::Failed {
+                kind: WakeFailure::ActivationGroupFull,
+                ..
+            })
+        ));
+        assert!(host.vms.calls().is_empty());
+
+        drop(occupied);
+        host.vms.refuse_wake(VmError::SnapshotUnusable {
+            reason: "first boot".into(),
+        });
+        assert_eq!(resume_instance(&host, &a).await.unwrap(), WakeOutcome::ColdBoot);
+        let record = host.state.record(&a.app_id).await.unwrap();
+        assert_eq!(record.pending_reason, None);
+        assert!(record.validated_at.is_none());
+        assert_eq!(record.start_attempts.attempts, 1);
+        assert_eq!(host.vms.calls(), vec![VmCall::Wake, VmCall::Boot]);
+        assert!(!host.state.has_guest_start(&a.app_id));
+    }
+
+    #[tokio::test]
+    async fn a_larger_group_allows_the_next_pass_to_start_a_deferred_deployment() {
+        use crate::domain::reconcile::instances::start_instance;
+        let host = test_host().await;
+        let a = member("app-1");
+        let mut pinned = member("pinned");
+        pinned.desired_state = DesiredInstanceState::Running;
+        configure(&host, 1, &[&a, &pinned]).await;
+        host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
+        start_instance(&host, &a).await;
+        assert!(host
+            .state
+            .record(&a.app_id)
+            .await
+            .unwrap()
+            .is_activation_deferred());
+        configure(&host, 2, &[&a, &pinned]).await;
+        start_instance(&host, &a).await;
+        assert_eq!(host.vms.calls(), vec![crate::ports::VmCall::Boot]);
+        assert_eq!(host.state.record(&a.app_id).await.unwrap().pending_reason, None);
+    }
+
     #[test]
     fn a_live_process_holds_a_place_regardless_of_reported_health_and_missing_status_is_unknown() {
         let check = Check {
