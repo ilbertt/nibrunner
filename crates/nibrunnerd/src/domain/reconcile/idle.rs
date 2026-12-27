@@ -335,14 +335,6 @@ async fn let_sleep(host: &Host, app_id: &AppId, policy: &ActivationPolicy) -> bo
             return false;
         }
     }
-    let now = crate::clock::now_ms();
-    let snapshot = host.state.snapshot().await;
-    if !waited_out(&snapshot, app_id, now) {
-        return false;
-    }
-    let Some(record) = snapshot.records.get(app_id) else {
-        return false;
-    };
     let requests_open = match host.open_http_requests().await {
         Ok(requests) => requests.get(app_id).copied().unwrap_or(0),
         Err(error) => {
@@ -350,16 +342,41 @@ async fn let_sleep(host: &Host, app_id: &AppId, policy: &ActivationPolicy) -> bo
             return false;
         }
     };
-    let mut signals = signals(&snapshot, record, requests_open);
-    let _http = if matches!(policy.sleep_when, protocol::SleepPolicy::TrafficIdle { .. }) {
+    let http = if matches!(policy.sleep_when, protocol::SleepPolicy::TrafficIdle { .. }) {
         let Some(lease) = hold_http(host, app_id).await else {
             return false;
         };
-        account_for_recent_completion(&mut signals, lease.last_completed_request_ms());
         Some(lease)
     } else {
         None
     };
+    let snapshot = host.state.snapshot().await;
+    let Some(record) = snapshot.records.get(app_id) else {
+        return false;
+    };
+    // A freshly accepted document can precede the pass that updates the persisted record.
+    let still_requested = host.cache.lock().await.latest().is_some_and(|desired| {
+        desired.instances.iter().any(|wanted| {
+            &wanted.app_id == app_id
+                && wanted.deployment_id == record.deployment_id
+                && wanted.desired_state == protocol::DesiredInstanceState::OnRequest
+                && wanted.activation() == *policy
+        })
+    });
+    let now = crate::clock::now_ms();
+    if !still_requested
+        || !waited_out(&snapshot, app_id, now)
+        || host
+            .customer_volumes
+            .as_ref()
+            .is_some_and(|volumes| volumes.migrating(app_id))
+    {
+        return false;
+    }
+    let mut signals = signals(&snapshot, record, requests_open);
+    if let Some(lease) = &http {
+        account_for_recent_completion(&mut signals, lease.last_completed_request_ms());
+    }
     let Some(due) = due(policy, record, &signals, now) else {
         left_up(app_id, record, policy, &signals, now);
         return false;
@@ -854,6 +871,39 @@ mod sleep_tests {
             };
             account_for_recent_completion(&mut signals, completed);
             assert_eq!(signals.last_active_at_ms, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_sleep_rechecks_the_deployment_and_its_current_policy() {
+        for replacement in [
+            desired_instance(|_| {}),
+            desired_instance(|instance| {
+                instance.desired_state = DesiredInstanceState::OnRequest;
+                instance.deployment_id = protocol::DeploymentId::parse("next").unwrap();
+            }),
+            desired_instance(|instance| {
+                instance.desired_state = DesiredInstanceState::OnRequest;
+                instance.activation = Some(protocol::ActivationPolicy {
+                    sleep_when: protocol::SleepPolicy::Never,
+                });
+            }),
+        ] {
+            let host = on_request_host(None).await;
+            last_reached(&host, DEFAULT_IDLE_TIMEOUT_MS as i64 + 1).await;
+            let id = app_id();
+            let policy = default_idle_policy();
+            let held = host.state.transition(&id).await;
+            let mut sleeping = Box::pin(let_sleep(&host, &id, &policy));
+            assert!(futures::poll!(&mut sleeping).is_pending());
+            host.cache
+                .lock()
+                .await
+                .accept(desired_state(|state| state.instances = vec![replacement]));
+            drop(held);
+            assert!(!sleeping.await);
+            assert!(host.vms.calls().is_empty());
+            assert!(host.router.prepare_suspension(&id).is_some());
         }
     }
 
