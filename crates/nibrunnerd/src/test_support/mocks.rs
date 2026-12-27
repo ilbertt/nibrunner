@@ -118,6 +118,7 @@ pub struct VmmSpy {
     present_taps: Arc<Mutex<Vec<String>>>,
     status: Arc<Mutex<VmStatus>>,
     on_boot: Arc<Mutex<Option<VmError>>>,
+    on_stop: Arc<Mutex<Option<VmError>>>,
     on_sleep: Arc<Mutex<Option<VmError>>>,
     on_wake: Arc<Mutex<Option<VmError>>>,
     verdict: Arc<Mutex<Option<String>>>,
@@ -132,6 +133,7 @@ impl Default for VmmSpy {
             present_taps: shared(Vec::new()),
             status: shared(VmStatus::default()),
             on_boot: shared(None),
+            on_stop: shared(None),
             on_sleep: shared(None),
             on_wake: shared(None),
             verdict: shared(None),
@@ -141,6 +143,10 @@ impl Default for VmmSpy {
 }
 
 impl VmmSpy {
+    pub fn stop_error(&self, error: Option<VmError>) {
+        *self.on_stop.lock().expect("no panic holds this lock") = error;
+    }
+
     pub fn boot_error(&self, error: Option<VmError>) {
         *self.on_boot.lock().expect("no panic holds this lock") = error;
     }
@@ -205,10 +211,10 @@ pub(crate) fn vmm_under(directory: PathBuf) -> (Arc<MockVmm>, VmmSpy) {
         push(&calls, VmCall::Wake);
         held(&on_wake).map_or(Ok(()), Err)
     });
-    let calls = spy.calls.clone();
+    let (calls, on_stop) = (spy.calls.clone(), spy.on_stop.clone());
     vms.expect_stop().returning(move |_| {
         push(&calls, VmCall::Stop);
-        Ok(())
+        held(&on_stop).map_or(Ok(()), Err)
     });
     let calls = spy.calls.clone();
     vms.expect_discard().returning(move |_| {
