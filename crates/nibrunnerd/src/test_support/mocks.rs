@@ -216,9 +216,10 @@ pub(crate) fn vmm_under(directory: PathBuf) -> (Arc<MockVmm>, VmmSpy) {
         push(&calls, VmCall::Stop);
         held(&on_stop).map_or(Ok(()), Err)
     });
-    let calls = spy.calls.clone();
+    let (calls, status) = (spy.calls.clone(), spy.status.clone());
     vms.expect_discard().returning(move |_| {
         push(&calls, VmCall::Discard);
+        *status.lock().expect("no panic holds this lock") = VmStatus::default();
         Ok(())
     });
     let (calls, removed_taps) = (spy.calls.clone(), spy.removed_taps.clone());

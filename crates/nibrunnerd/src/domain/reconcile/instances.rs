@@ -162,6 +162,24 @@ pub async fn stop_instance(host: &Host, app_id: &AppId, reason: &str) -> bool {
     true
 }
 
+pub(super) async fn reset_for_volume_recovery(host: &Host, desired: &DesiredInstance) {
+    host.state
+        .update_record(&desired.app_id, |record| {
+            let fields = RecordFields {
+                host_port: record.host_port,
+                guest_ipv4: record.guest_ipv4.clone(),
+                ports: std::mem::take(&mut record.ports),
+                ..record_fields_without_slot(desired)
+            };
+            let mut pending = InstanceRecord::new(fields, InstanceState::Pending, initial_tracker());
+            if record.deployment_id == pending.deployment_id {
+                pending.validated_at = record.validated_at.take();
+            }
+            *record = pending;
+        })
+        .await;
+}
+
 /// Puts the microVM to sleep and says how that went; nothing when there was no microVM to put
 /// down, or no slot for it to come back to and it was stopped instead.
 pub async fn suspend_instance(host: &Host, app_id: &AppId, why: SleepReason) -> Option<SleepOutcome> {
@@ -347,11 +365,19 @@ pub async fn hold_instance(host: &Host, desired: &DesiredInstance) {
         return;
     };
     host.state
-        .put_record(InstanceRecord::new(
-            record_fields(desired, &slot),
-            InstanceState::Stopped,
-            initial_tracker(),
-        ))
+        .modify(|snapshot| {
+            let mut held = InstanceRecord::new(
+                record_fields(desired, &slot),
+                InstanceState::Stopped,
+                initial_tracker(),
+            );
+            held.validated_at = snapshot
+                .records
+                .get(&desired.app_id)
+                .filter(|previous| previous.deployment_id == held.deployment_id)
+                .and_then(|previous| previous.validated_at.clone());
+            snapshot.records.insert(desired.app_id.clone(), held);
+        })
         .await;
     tracing::info!(app_id = %desired.app_id, host_port = %slot.host_port, "app is held stopped");
 }
@@ -846,9 +872,10 @@ async fn settle(
     if host.state.has_guest_start(&record.app_id) {
         return;
     }
-    let health = if status.active && due {
+    let (health, validated_at) = if status.active && due {
         let probed = std::time::Instant::now();
-        let outcome = if !asks_the_port(&record.health, &record.health_check) {
+        let asked_port = asks_the_port(&record.health, &record.health_check);
+        let outcome = if !asked_port {
             // A boot-completed tenant found listening is asked nothing more: that its microVM is
             // still up is the whole of what this host reads about it after that.
             Ok(())
@@ -879,14 +906,14 @@ async fn settle(
                 }
             })
             .await;
-        apply_probe(
-            &record.health,
-            outcome,
-            &now_timestamp(),
-            record.health_check.probe().healthy_threshold,
-        )
+        let probed_at = now_timestamp();
+        let threshold = record.health_check.probe().healthy_threshold;
+        let answered = asked_port && outcome.is_ok();
+        let health = apply_probe(&record.health, outcome, &probed_at, threshold);
+        let validated_at = (answered && health.consecutive_successes >= threshold).then_some(probed_at);
+        (health, validated_at)
     } else {
-        record.health.clone()
+        (record.health.clone(), None)
     };
 
     let state = evaluate_instance_state(&LifecycleInputs {
@@ -920,22 +947,31 @@ async fn settle(
         return;
     }
 
+    let validated_at = validated_at.filter(|_| state == InstanceState::Running);
     if state == record.state {
         // An instance that stays unhealthy keeps its sentence current — the count grows and how
         // the probes fail can change — but only a probe changes it, and the status loop passes
         // every second.
         let said = unwell(state, &health, &record);
+        let mut observed_validation = false;
         host.state
             .update_record(&record.app_id, |latest| {
                 if !latest.has_same_start(&record) {
                     return;
                 }
                 latest.health = health;
+                if latest.validated_at.is_none() {
+                    observed_validation = validated_at.is_some();
+                    latest.validated_at = validated_at;
+                }
                 if said.is_some() && latest.message != said {
                     latest.message = said;
                 }
             })
             .await;
+        if observed_validation {
+            host.state.signal_report();
+        }
         return;
     }
     let message = verdict(host, state, &status, &health, &record).await;
@@ -962,6 +998,9 @@ async fn settle(
             let first_ready = state == InstanceState::Running && !latest.health.ever_healthy;
             latest.health = health;
             latest.state = state;
+            if latest.validated_at.is_none() {
+                latest.validated_at = validated_at;
+            }
             if state == InstanceState::Running {
                 latest.kvm_entry_retries = 0;
             }
@@ -1887,8 +1926,12 @@ mod tests {
     #[tokio::test]
     async fn a_stop_leaves_the_record_stopped_with_the_attempts_it_spent_given_back() {
         let host = test_host().await;
+        let validated_at = Some(now_timestamp());
         host.state
-            .put_record(instance_record(|record| record.start_attempts = spent_window()))
+            .put_record(instance_record(|record| {
+                record.start_attempts = spent_window();
+                record.validated_at = validated_at.clone();
+            }))
             .await;
 
         stop_instance(&host, &app_id(), "not-desired").await;
@@ -1897,6 +1940,7 @@ mod tests {
         assert_eq!(record.state, InstanceState::Stopped);
         assert!(record.stop_requested);
         assert_eq!(record.start_attempts, NO_START_ATTEMPTS);
+        assert_eq!(record.validated_at, validated_at);
         assert_eq!(host.vms.calls(), vec![crate::ports::VmCall::Stop]);
     }
 
@@ -2142,8 +2186,10 @@ mod tests {
     async fn a_cold_boot_starts_the_count_of_the_guests_restarts_over() {
         let host = test_host().await;
         host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
+        let validated_at = Some(now_timestamp());
         host.state
             .put_record(instance_record(|record| {
+                record.validated_at = validated_at.clone();
                 record.restart_count = 5;
                 record.last_restart = Some(reported_restart(|_| {}));
                 record.stop_requested = false;
@@ -2156,6 +2202,7 @@ mod tests {
         assert_eq!(record.state, InstanceState::Starting);
         assert_eq!(record.restart_count, 0);
         assert_eq!(record.last_restart, None);
+        assert_eq!(record.validated_at, validated_at);
         assert!(record.started_at.is_some());
         assert!(!record.stop_requested);
         assert_eq!(
@@ -2468,6 +2515,7 @@ mod tests {
             InstanceState::Starting,
             "up, but nothing listening yet"
         );
+        assert_eq!(record.validated_at, None);
         assert_eq!(record.health.consecutive_failures, 1);
         let asked_again_at = host.state.snapshot().await.next_probe_at_ms[&app_id()];
         assert!(
@@ -2482,6 +2530,9 @@ mod tests {
         let record = probed(&host).await;
         assert_eq!(record.state, InstanceState::Running);
         assert!(record.health.ever_healthy);
+        let validated_at = record.validated_at;
+        assert!(validated_at.is_some());
+        assert_eq!(validated_at, record.health.last_healthy_at);
 
         host.state
             .update_record(&app_id(), |record| record.http_port = nobody_listening)
@@ -2494,6 +2545,45 @@ mod tests {
         );
         assert_eq!(record.health.consecutive_failures, 0, "it is never asked again");
         assert_eq!(record.message, None);
+        assert_eq!(record.validated_at, validated_at);
+    }
+
+    #[tokio::test]
+    async fn a_readopted_boot_completed_guest_needs_an_observed_readiness_check_to_be_validated() {
+        let host = test_host().await;
+        host.vms.set_status(up());
+        let mut legacy = well_until_now(protocol::HttpPort::new(1).unwrap());
+        legacy.health_check = protocol::HealthCheck::BootCompleted;
+        legacy.health.last_healthy_at = legacy.started_at.clone();
+        host.state.put_record(legacy).await;
+
+        let record = probed(&host).await;
+        assert_eq!(record.state, InstanceState::Running);
+        assert_eq!(record.validated_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_readopted_running_guest_is_validated_when_a_real_probe_reaches_its_threshold() {
+        let host = test_host().await;
+        host.vms.set_status(up());
+        let listening = listening().await;
+        let mut legacy = well_until_now(listening);
+        legacy.health_check = protocol::HealthCheck::Tcp {
+            probe: protocol::Probe {
+                healthy_threshold: 2,
+                ..*TCP_HEALTH_CHECK.probe()
+            },
+        };
+        host.state.put_record(legacy).await;
+
+        let record = probed(&host).await;
+        assert_eq!(record.state, InstanceState::Running);
+        assert_eq!(record.validated_at, None);
+
+        let record = probed(&host).await;
+        assert_eq!(record.state, InstanceState::Running);
+        assert!(record.validated_at.is_some());
+        assert_eq!(record.validated_at, record.health.last_healthy_at);
     }
 
     fn up() -> VmStatus {

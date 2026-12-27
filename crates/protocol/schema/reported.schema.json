@@ -572,6 +572,17 @@
         },
         "state": {
           "$ref": "#/$defs/InstanceState"
+        },
+        "validatedAt": {
+          "description": "When this host first observed the deployment pass its configured readiness check.\nRetained across later state changes for that deployment.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
