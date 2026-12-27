@@ -197,6 +197,7 @@ pub trait Vmm: Send + Sync {
     async fn discard(&self, app_id: &AppId) -> Result<(), VmError>;
     async fn delete_tap(&self, tap_name: &str) -> Result<(), VmError>;
     async fn tap_names(&self) -> Vec<String>;
+    /// An absent entry means ownership could not be verified. A missing process record has a default status.
     async fn statuses(&self, app_ids: &[AppId]) -> BTreeMap<AppId, VmStatus>;
     async fn adopted_app_ids(&self) -> Vec<AppId>;
     /// Listen again for the log output of a microVM adopted from an earlier daemon run. The
