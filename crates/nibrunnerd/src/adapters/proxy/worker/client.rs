@@ -9,6 +9,18 @@ use tokio::net::UnixStream;
 use super::wire::{self, Reply, Request, CONTROL_TIMEOUT};
 use crate::domain::report::routes::RouteTarget;
 
+#[must_use]
+pub struct SuspensionLease {
+    _stream: BufReader<UnixStream>,
+    last_completed_request_ms: Option<i64>,
+}
+
+impl SuspensionLease {
+    pub fn last_completed_request_ms(&self) -> Option<i64> {
+        self.last_completed_request_ms
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpWorkerClient {
     path: PathBuf,
@@ -35,7 +47,7 @@ impl HttpWorkerClient {
         match reply {
             Reply::Ready => Ok(()),
             Reply::Failed(message) => Err(io::Error::other(message)),
-            Reply::Active(_) | Reply::Metrics(_) => Err(io::ErrorKind::InvalidData.into()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 
@@ -51,7 +63,7 @@ impl HttpWorkerClient {
         match self.request(Request::Active).await?.1 {
             Reply::Active(apps) => Ok(apps),
             Reply::Failed(message) => Err(io::Error::other(message)),
-            Reply::Ready | Reply::Metrics(_) => Err(io::ErrorKind::InvalidData.into()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 
@@ -59,7 +71,22 @@ impl HttpWorkerClient {
         match self.request(Request::Metrics).await?.1 {
             Reply::Metrics(metrics) => Ok(metrics),
             Reply::Failed(message) => Err(io::Error::other(message)),
-            Reply::Ready | Reply::Active(_) => Err(io::ErrorKind::InvalidData.into()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub async fn prepare_suspension(&self, app_id: &AppId) -> io::Result<Option<SuspensionLease>> {
+        let (stream, reply) = self.request(Request::PrepareSuspension(app_id.clone())).await?;
+        match reply {
+            Reply::SuspensionPrepared {
+                last_completed_request_ms,
+            } => Ok(Some(SuspensionLease {
+                _stream: stream,
+                last_completed_request_ms,
+            })),
+            Reply::SuspensionBusy => Ok(None),
+            Reply::Failed(message) => Err(io::Error::other(message)),
+            _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 

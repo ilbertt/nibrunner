@@ -27,6 +27,7 @@ pub(super) enum Request {
     Drain,
     Close(AppId),
     Discard(AppId),
+    PrepareSuspension(AppId),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,6 +36,8 @@ pub(super) enum Reply {
     Active(BTreeMap<AppId, u64>),
     Metrics(crate::domain::metrics::proxy::ProxySnapshot),
     Failed(String),
+    SuspensionPrepared { last_completed_request_ms: Option<i64> },
+    SuspensionBusy,
 }
 
 pub(super) async fn read<T: DeserializeOwned>(stream: &mut BufReader<UnixStream>) -> io::Result<T> {
