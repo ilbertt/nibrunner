@@ -229,6 +229,14 @@ fn signals(snapshot: &HostSnapshot, record: &InstanceRecord, requests_open: u64)
     }
 }
 
+fn account_for_recent_completion(signals: &mut ActivitySignals, completed_at_ms: Option<i64>) {
+    // The sample already accounts for traffic up to its measurement time. The lease closes
+    // the window between that sample and preventing new requests from reaching the guest.
+    if completed_at_ms > signals.measured_at_ms {
+        signals.last_active_at_ms = signals.last_active_at_ms.max(completed_at_ms);
+    }
+}
+
 fn due(
     policy: &ActivationPolicy,
     record: &InstanceRecord,
@@ -279,6 +287,38 @@ fn left_up(
     );
 }
 
+struct HttpSuspension<'a> {
+    local: crate::adapters::proxy::router::RouterSuspensionLease,
+    workers: Option<crate::adapters::proxy::worker::process::WorkerSuspension<'a>>,
+}
+
+impl HttpSuspension<'_> {
+    fn last_completed_request_ms(&self) -> Option<i64> {
+        self.local.last_completed_request_ms().max(
+            self.workers
+                .as_ref()
+                .and_then(|workers| workers.last_completed_request_ms()),
+        )
+    }
+}
+
+async fn hold_http<'a>(host: &'a Host, app_id: &AppId) -> Option<HttpSuspension<'a>> {
+    let local = host.router.prepare_suspension(app_id)?;
+    let workers = if let Some(proxy) = &host.http_proxy {
+        match proxy.prepare_suspension(app_id).await {
+            Ok(Some(leases)) => Some(leases),
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%app_id, %error, "HTTP workers could not reserve the app for sleep");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    Some(HttpSuspension { local, workers })
+}
+
 /// Puts the app to sleep if it is still due, and says whether it went.
 async fn let_sleep(host: &Host, app_id: &AppId, policy: &ActivationPolicy) -> bool {
     // Another sleep or wake may finish while this pass waits, invalidating the decision that
@@ -310,7 +350,16 @@ async fn let_sleep(host: &Host, app_id: &AppId, policy: &ActivationPolicy) -> bo
             return false;
         }
     };
-    let signals = signals(&snapshot, record, requests_open);
+    let mut signals = signals(&snapshot, record, requests_open);
+    let _http = if matches!(policy.sleep_when, protocol::SleepPolicy::TrafficIdle { .. }) {
+        let Some(lease) = hold_http(host, app_id).await else {
+            return false;
+        };
+        account_for_recent_completion(&mut signals, lease.last_completed_request_ms());
+        Some(lease)
+    } else {
+        None
+    };
     let Some(due) = due(policy, record, &signals, now) else {
         left_up(app_id, record, policy, &signals, now);
         return false;
@@ -793,6 +842,31 @@ mod sleep_tests {
         host.slot_for(&app_id()).await.unwrap();
         host.state.put_record(quiet_record()).await;
         host
+    }
+
+    #[test]
+    fn only_a_request_completed_after_the_traffic_sample_reopens_the_idle_window() {
+        for (completed, expected) in [(None, 5), (Some(9), 5), (Some(10), 5), (Some(11), 11)] {
+            let mut signals = ActivitySignals {
+                last_active_at_ms: Some(5),
+                measured_at_ms: Some(10),
+                ..Default::default()
+            };
+            account_for_recent_completion(&mut signals, completed);
+            assert_eq!(signals.last_active_at_ms, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_pass_must_own_the_forwarding_gate_before_sleeping_the_guest() {
+        let host = on_request_host(None).await;
+        last_reached(&host, DEFAULT_IDLE_TIMEOUT_MS as i64 + 1).await;
+        let held = host.router.prepare_suspension(&app_id()).unwrap();
+        assert!(!let_sleep(&host, &app_id(), &default_idle_policy()).await);
+        assert!(host.vms.calls().is_empty());
+        drop(held);
+        assert!(let_sleep(&host, &app_id(), &default_idle_policy()).await);
+        assert!(host.router.prepare_suspension(&app_id()).is_some());
     }
 
     #[tokio::test]
