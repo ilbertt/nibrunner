@@ -139,3 +139,76 @@ async fn an_unfinished_control_request_does_not_block_another_controller() {
     client.drain().await.unwrap();
     serving.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_suspension_refuses_open_streams_and_queued_requests_use_current_routes_after_release() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        crate::install_crypto_provider();
+        let directory = tempfile::tempdir().unwrap();
+        let (client, serving) = worker(directory.path(), "suspend").await;
+        let app = app_id();
+        let guest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let initial_port = guest.local_addr().unwrap().port();
+        route(&client, initial_port).await;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        client.attach(listener).await.unwrap();
+
+        let mut existing = request(address).await;
+        let (mut original, _) = guest.accept().await.unwrap();
+        headers(&mut original).await;
+        original
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(headers(&mut existing).await.starts_with("HTTP/1.1 200"));
+        client.apply(Vec::new()).await.unwrap();
+        assert!(client.prepare_suspension(&app).await.unwrap().is_none());
+        route(&client, initial_port).await;
+
+        let before_completion = crate::clock::now_ms();
+        original.write_all(b"first").await.unwrap();
+        let mut body = Vec::new();
+        existing.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"first");
+        let lease = loop {
+            if let Some(lease) = client.prepare_suspension(&app).await.unwrap() {
+                break lease;
+            }
+        };
+        assert!(lease.last_completed_request_ms().unwrap() >= before_completion);
+
+        let other_app = protocol::AppId::parse("another-app").unwrap();
+        let other_lease = client.prepare_suspension(&other_app).await.unwrap().unwrap();
+        assert_eq!(other_lease.last_completed_request_ms(), None);
+        drop(other_lease);
+        assert!(client.prepare_suspension(&app).await.unwrap().is_none());
+
+        let mut waiting = request(address).await;
+        while client.metrics().await.unwrap().in_flight == 0 {}
+        assert!(client.active().await.unwrap().is_empty());
+
+        let replacement = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        route(&client, replacement.local_addr().unwrap().port()).await;
+        client.close_connections_to(&app).await.unwrap();
+        drop(original);
+        drop(guest);
+        drop(lease);
+
+        let (mut replacement, _) = replacement.accept().await.unwrap();
+        headers(&mut replacement).await;
+        replacement
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh")
+            .await
+            .unwrap();
+        assert!(headers(&mut waiting).await.starts_with("HTTP/1.1 200"));
+        body.clear();
+        waiting.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"fresh");
+
+        client.drain().await.unwrap();
+        serving.await.unwrap().unwrap();
+    })
+    .await
+    .expect("suspension refused active streams and released queued requests onto fresh routes");
+}

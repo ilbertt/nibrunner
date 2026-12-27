@@ -2,7 +2,7 @@ mod client;
 pub mod process;
 mod wire;
 
-pub use client::HttpWorkerClient;
+pub use client::{HttpWorkerClient, SuspensionLease};
 
 use std::io;
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use self::wire::{Reply, Request, CONTROL_TIMEOUT};
 use super::http_log::HttpRequestLog;
 use super::listener::HttpListener;
+use super::router::RouterSuspensionLease;
 use super::{router, RouteTable, Router};
 use crate::config::HostConfig;
 use crate::domain::metrics::HostMetrics;
@@ -109,12 +110,16 @@ impl Worker {
         Ok(())
     }
 
-    async fn answer(self: &Arc<Self>, stream: UnixStream) -> io::Result<()> {
+    async fn answer(
+        self: &Arc<Self>,
+        stream: UnixStream,
+    ) -> io::Result<Option<(BufReader<UnixStream>, RouterSuspensionLease)>> {
         let mut stream = BufReader::new(stream);
         let request = match wire::read::<Request>(&mut stream).await {
             Ok(request) => request,
             Err(_) => {
-                return wire::write(stream.get_mut(), &Reply::Failed("invalid worker request".into())).await;
+                wire::write(stream.get_mut(), &Reply::Failed("invalid worker request".into())).await?;
+                return Ok(None);
             }
         };
         match request {
@@ -131,11 +136,12 @@ impl Worker {
                     ))
                 };
                 if let Err(error) = result {
-                    return wire::write(stream.get_mut(), &Reply::Failed(error.to_string())).await;
+                    wire::write(stream.get_mut(), &Reply::Failed(error.to_string())).await?;
+                    return Ok(None);
                 }
             }
-            Request::Attach => return self.attach(stream).await,
-            Request::Export => return self.export(stream).await,
+            Request::Attach => return self.attach(stream).await.map(|()| None),
+            Request::Export => return self.export(stream).await.map(|()| None),
             Request::Routes(routes) => self.router.apply(RouteTable::from_targets(&routes)).await,
             Request::Close(app_id) => self.router.close_connections_to(&app_id).await,
             Request::Discard(app_id) => {
@@ -143,14 +149,27 @@ impl Worker {
                 self.metrics.forget(&app_id);
             }
             Request::Active => {
-                return wire::write(
+                wire::write(
                     stream.get_mut(),
                     &Reply::Active(self.metrics.proxy.open_requests()),
                 )
-                .await;
+                .await?;
+                return Ok(None);
             }
             Request::Metrics => {
-                return wire::write(stream.get_mut(), &Reply::Metrics(self.metrics.proxy.snapshot())).await;
+                wire::write(stream.get_mut(), &Reply::Metrics(self.metrics.proxy.snapshot())).await?;
+                return Ok(None);
+            }
+            Request::PrepareSuspension(app_id) => {
+                let Some(lease) = self.router.prepare_suspension(&app_id) else {
+                    wire::write(stream.get_mut(), &Reply::SuspensionBusy).await?;
+                    return Ok(None);
+                };
+                let reply = Reply::SuspensionPrepared {
+                    last_completed_request_ms: lease.last_completed_request_ms(),
+                };
+                wire::write(stream.get_mut(), &reply).await?;
+                return Ok(Some((stream, lease)));
             }
             Request::Drain => {
                 let previous = std::mem::replace(&mut *self.listener.lock().await, Listening::Draining);
@@ -161,8 +180,16 @@ impl Worker {
                 }
             }
         }
-        wire::write(stream.get_mut(), &Reply::Ready).await
+        wire::write(stream.get_mut(), &Reply::Ready).await?;
+        Ok(None)
     }
+}
+
+async fn hold_suspension(mut stream: BufReader<UnixStream>, _lease: RouterSuspensionLease) -> io::Result<()> {
+    if stream.read(&mut [0]).await? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 pub async fn serve(config: HostConfig, path: PathBuf) -> io::Result<()> {
@@ -217,7 +244,12 @@ pub async fn serve(config: HostConfig, path: PathBuf) -> io::Result<()> {
                 requests.spawn(async move {
                     let result = tokio::time::timeout(CONTROL_TIMEOUT, worker.answer(stream)).await;
                     match result {
-                        Ok(Ok(())) => {},
+                        Ok(Ok(Some((stream, lease)))) => {
+                            if let Err(error) = hold_suspension(stream, lease).await {
+                                tracing::warn!(%error, "HTTP worker suspension control connection failed");
+                            }
+                        }
+                        Ok(Ok(None)) => {},
                         Ok(Err(error)) => tracing::warn!(%error, "HTTP worker control request failed"),
                         Err(_) => tracing::warn!("HTTP worker control request timed out"),
                     }
