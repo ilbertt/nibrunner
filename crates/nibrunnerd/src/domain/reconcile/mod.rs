@@ -30,6 +30,11 @@ pub async fn observe(host: &Host, desired: &HostDesiredState) -> ObservedState {
     let statuses = host.vms.statuses(&app_ids).await;
 
     ObservedState {
+        unknown_guests: app_ids
+            .iter()
+            .filter(|id| !statuses.contains_key(*id))
+            .cloned()
+            .collect(),
         instances: app_ids
             .iter()
             .map(|app_id| {
@@ -245,6 +250,9 @@ pub async fn reconcile(host: &Arc<Host>, desired: &HostDesiredState, trigger: Tr
     host.cron_runs.synchronize(&enabled).await;
     let observed = observe(host, desired).await;
     let mut plan = plan_reconcile(desired, &observed);
+    if !observed.unknown_guests.is_empty() {
+        retain_app_work(&mut plan, |app| !observed.unknown_guests.contains(app));
+    }
     if let Some(customer) = &host.customer_volumes {
         retain_app_work(&mut plan, |app| !customer.migrating(app));
     }
@@ -395,6 +403,29 @@ mod tests {
         drop(transition);
         stopping.await;
         assert_eq!(host.vms.calls(), vec![VmCall::Stop, VmCall::Discard]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_status_keeps_the_guest_and_slot_until_the_process_can_be_checked() {
+        let _serial = ONE_HOST_AT_A_TIME.lock().await;
+        let host = test_host().await;
+        let slot = host.slot_for(&app_id()).await.unwrap();
+        host.state.put_record(instance_record(|_| {})).await;
+        host.vms.hide_status(Some(app_id()));
+        let empty = desired_state(|_| {});
+        reconcile(host.arc(), &empty, Trigger::Change).await;
+        instances::refresh_states(host.arc()).await;
+        assert_eq!(host.slot_of(&app_id()).await, Some(slot));
+        assert_eq!(
+            host.state.record(&app_id()).await.unwrap().state,
+            InstanceState::Running
+        );
+        assert!(host.vms.calls().is_empty());
+
+        host.vms.hide_status(None);
+        reconcile(host.arc(), &empty, Trigger::Tick).await;
+        assert!(host.state.record(&app_id()).await.is_none());
+        assert!(host.vms.calls().contains(&VmCall::Discard));
     }
 
     #[tokio::test]

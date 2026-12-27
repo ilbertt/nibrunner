@@ -49,6 +49,7 @@ pub struct ObservedExport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ObservedState {
+    pub unknown_guests: BTreeSet<AppId>,
     pub instances: Vec<ObservedInstance>,
     pub volumes: Vec<ObservedVolume>,
     pub checkpoints: Vec<ObservedCheckpoint>,
