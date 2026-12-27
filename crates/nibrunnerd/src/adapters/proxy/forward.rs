@@ -18,25 +18,33 @@ use tokio::sync::RwLock;
 
 use crate::domain::metrics::proxy::OpenRequest;
 
+use super::suspension::RequestActivity;
+
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
 pub(crate) struct ForwardedRequest {
     _metrics: OpenRequest,
     _concurrency: Option<super::concurrency::Permit>,
+    _activity: Option<RequestActivity>,
 }
 
 impl ForwardedRequest {
-    pub(crate) fn new(metrics: OpenRequest, concurrency: Option<super::concurrency::Permit>) -> Self {
+    pub(super) fn new(
+        metrics: OpenRequest,
+        concurrency: Option<super::concurrency::Permit>,
+        activity: Option<RequestActivity>,
+    ) -> Self {
         Self {
             _metrics: metrics,
             _concurrency: concurrency,
+            _activity: activity,
         }
     }
 }
 
 impl From<OpenRequest> for ForwardedRequest {
     fn from(metrics: OpenRequest) -> Self {
-        Self::new(metrics, None)
+        Self::new(metrics, None, None)
     }
 }
 
@@ -658,7 +666,7 @@ mod tests {
                                         ))
                                     }
                                 };
-                            let open = ForwardedRequest::new(metrics.open(&app_id), permit);
+                            let open = ForwardedRequest::new(metrics.open(&app_id), permit, None);
                             Ok::<_, std::convert::Infallible>(
                                 forward(&client, request, host, port, keep_alive, open).await,
                             )

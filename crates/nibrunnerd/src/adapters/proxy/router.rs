@@ -20,6 +20,10 @@ use crate::adapters::proxy::jwt::{JwtVerifier, PolicyError};
 use crate::adapters::proxy::pem;
 use crate::domain::report::routes::RouteTarget;
 
+use super::concurrency::Permit;
+pub use super::suspension::RouterSuspensionLease;
+use super::suspension::{Activity, Admission, RequestActivity};
+
 const LOOPBACK: &str = "127.0.0.1";
 
 // Nothing otherwise bounds how long a caller may take to finish a handshake or send a request
@@ -108,10 +112,17 @@ pub struct Arrival {
     pub secure: bool,
 }
 
+enum Disposition {
+    Refused(StatusCode, &'static str),
+    Limited,
+    Forward(RequestActivity, Option<Permit>),
+}
+
 pub struct Router {
     fallback: Option<crate::config::HttpFallback>,
     routes: RwLock<Arc<RouteTable>>,
     upstreams: Upstreams,
+    activity: Activity,
     pub(super) metrics: Arc<HostMetrics>,
     http_log: Option<Arc<HttpRequestLog>>,
     concurrency: Option<super::concurrency::ConcurrencyLimiter>,
@@ -137,26 +148,40 @@ impl Router {
             concurrency: limits.map(super::concurrency::ConcurrencyLimiter::new),
             routes: RwLock::new(Arc::new(RouteTable::default())),
             upstreams: Upstreams::default(),
+            activity: Activity::default(),
             metrics,
             http_log,
         })
     }
 
     pub async fn discard_http_log(&self, app_id: &AppId) {
-        Arc::make_mut(&mut *self.routes.write().await)
-            .by_hostname
-            .retain(|_, route| &route.app_id != app_id);
+        {
+            let mut routes = self.routes.write().await;
+            Arc::make_mut(&mut *routes)
+                .by_hostname
+                .retain(|_, route| &route.app_id != app_id);
+            self.activity.forget_route(app_id);
+        }
         if let Some(http_log) = &self.http_log {
             http_log.discard(app_id).await;
         }
     }
 
     pub async fn apply(&self, table: RouteTable) {
-        self.upstreams.keep_only(&table.apps()).await;
+        let apps = table.apps();
+        self.upstreams.keep_only(&apps).await;
         if let Some(concurrency) = &self.concurrency {
-            concurrency.keep_only(&table.apps());
+            concurrency.keep_only(&apps);
         }
-        *self.routes.write().await = Arc::new(table);
+        let mut routes = self.routes.write().await;
+        self.activity.keep_routes(
+            &table
+                .by_hostname
+                .values()
+                .map(|route| (&route.app_id, &route.deployment_id))
+                .collect(),
+        );
+        *routes = Arc::new(table);
         self.jwks_changed.notify_one();
     }
 
@@ -187,6 +212,10 @@ impl Router {
                 _ = tokio::time::sleep(jwks::RETRY_INTERVAL) => {},
             }
         }
+    }
+
+    pub fn prepare_suspension(&self, app_id: &AppId) -> Option<RouterSuspensionLease> {
+        self.activity.prepare_suspension(app_id)
     }
 
     pub async fn close_connections_to(&self, app_id: &AppId) {
@@ -264,8 +293,8 @@ impl Router {
             );
             return (response, Outcome::Redirected, None);
         }
-        let (route, logging, access) = {
-            let routes = self.routes.read().await;
+        let (route, disposition, logging) = loop {
+            let routes = self.routes().await;
             let Some(route) = routes.route_for(&hostname) else {
                 return (
                     say(
@@ -276,6 +305,36 @@ impl Router {
                     None,
                 );
             };
+            let refusal = self
+                .access_refusal(routes.verifiers.get(&route.app_id), request.headers())
+                .await;
+            let current_routes = self.routes.read().await;
+            if !Arc::ptr_eq(&routes, &current_routes) {
+                continue;
+            }
+
+            let disposition = if let Some((status, message)) = refusal {
+                Disposition::Refused(status, message)
+            } else {
+                let permit = self
+                    .concurrency
+                    .as_ref()
+                    .map(|limits| limits.acquire(&route.app_id))
+                    .transpose();
+                match permit {
+                    Err(()) => Disposition::Limited,
+                    Ok(permit) => match self.activity.admit(&route) {
+                        Admission::Admitted(activity) => Disposition::Forward(activity, permit),
+                        Admission::Suspended(mut suspended) => {
+                            drop(current_routes);
+                            drop(routes);
+                            let _ = suspended.changed().await;
+                            drop(permit);
+                            continue;
+                        }
+                    },
+                }
+            };
             let logging = if let Some(log) = &self.http_log {
                 Some((
                     log.begin(&route.app_id).await,
@@ -285,70 +344,40 @@ impl Router {
             } else {
                 None
             };
-            let access = routes.verifiers.get(&route.app_id).cloned();
-            (route, logging, access)
+            break (route, disposition, logging);
         };
-        let refusal = match access {
-            Some(Err(_)) => Some((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "This app's access policy is invalid.\n",
-            )),
-            Some(Ok(verifier)) => {
-                let keys = match verifier.jwks_url() {
-                    Some(url) => self.jwks.get(url).await,
-                    None => None,
-                };
-                if verifier.jwks_url().is_some() && keys.is_none() {
-                    Some((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "This app's access keys are unavailable.\n",
-                    ))
-                } else if !verifier.permits(request.headers(), keys.as_deref()) {
-                    Some((StatusCode::FORBIDDEN, "A valid access token is required.\n"))
-                } else {
-                    None
-                }
+        let (response, outcome) = match disposition {
+            Disposition::Refused(status, message) => (say(status, message), Outcome::Refused),
+            Disposition::Limited => {
+                let mut response = say(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "This host or app is busy. Please retry.\n",
+                );
+                response
+                    .headers_mut()
+                    .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+                self.metrics.proxy.app_refused(&route.app_id);
+                (response, Outcome::Refused)
             }
-            _ => None,
-        };
-        let (response, outcome) = if let Some((status, message)) = refusal {
-            (say(status, message), Outcome::Refused)
-        } else {
-            note_the_hop(request.headers_mut(), arrival.peer, arrival.secure, &hostname);
-            let permit = self
-                .concurrency
-                .as_ref()
-                .map(|limits| limits.acquire(&route.app_id))
-                .transpose();
-            match permit {
-                Err(()) => {
-                    let mut response = say(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "This host or app is busy. Please retry.\n",
-                    );
-                    response
-                        .headers_mut()
-                        .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
-                    self.metrics.proxy.app_refused(&route.app_id);
-                    (response, Outcome::Refused)
-                }
-                Ok(permit) => {
-                    let open =
-                        super::forward::ForwardedRequest::new(self.metrics.proxy.open(&route.app_id), permit);
-                    let upstream = self.upstreams.to(&route.app_id).await;
-                    let response =
-                        forward(&upstream, request, LOOPBACK, route.host_port.get(), true, open).await;
-                    let reached = response.extensions().get::<Unreachable>().is_none();
-                    self.metrics
-                        .proxy
-                        .app_answered(&route.app_id, response.status(), reached);
-                    let outcome = if reached {
-                        Outcome::Served
-                    } else {
-                        Outcome::Unreachable
-                    };
-                    (response, outcome)
-                }
+            Disposition::Forward(activity, permit) => {
+                note_the_hop(request.headers_mut(), arrival.peer, arrival.secure, &hostname);
+                let open = super::forward::ForwardedRequest::new(
+                    self.metrics.proxy.open(&route.app_id),
+                    permit,
+                    Some(activity),
+                );
+                let upstream = self.upstreams.to(&route.app_id).await;
+                let response = forward(&upstream, request, LOOPBACK, route.host_port.get(), true, open).await;
+                let reached = response.extensions().get::<Unreachable>().is_none();
+                self.metrics
+                    .proxy
+                    .app_answered(&route.app_id, response.status(), reached);
+                let outcome = if reached {
+                    Outcome::Served
+                } else {
+                    Outcome::Unreachable
+                };
+                (response, outcome)
             }
         };
         if let (Some(log), Some((scope, method, uri))) = (&self.http_log, logging) {
@@ -364,6 +393,36 @@ impl Router {
             );
         }
         (response, outcome, Some(route))
+    }
+
+    async fn access_refusal(
+        &self,
+        access: Option<&Result<Arc<JwtVerifier>, PolicyError>>,
+        headers: &hyper::HeaderMap,
+    ) -> Option<(StatusCode, &'static str)> {
+        let verifier = match access? {
+            Ok(verifier) => verifier,
+            Err(_) => {
+                return Some((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "This app's access policy is invalid.\n",
+                ));
+            }
+        };
+        let keys = match verifier.jwks_url() {
+            Some(url) => {
+                let Some(keys) = self.jwks.get(url).await else {
+                    return Some((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "This app's access keys are unavailable.\n",
+                    ));
+                };
+                Some(keys)
+            }
+            None => None,
+        };
+        (!verifier.permits(headers, keys.as_deref()))
+            .then_some((StatusCode::FORBIDDEN, "A valid access token is required.\n"))
     }
 }
 
@@ -771,6 +830,7 @@ mod tests {
         router.apply(RouteTable::from_targets(&targets)).await;
         let port = serving(router.clone()).await;
 
+        let lease = router.prepare_suspension(&records[0].app_id).unwrap();
         for hostname in ["app-1.apps.example.com", "custom.example.com"] {
             for header in ["", "Cf-Access-Jwt-Assertion: invalid\r\n"] {
                 let answer = asked(
@@ -782,6 +842,7 @@ mod tests {
             }
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
+        drop(lease);
         let signed = token(JwtAlgorithm::EdDSA, &claims());
         let request = format!(
             "GET / HTTP/1.0\r\nHost: custom.example.com\r\nCf-Access-Jwt-Assertion: {signed}\r\n\r\n"
@@ -1383,6 +1444,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_queued_request_consumes_capacity_and_rechecks_access_after_suspension() {
+        use tokio::io::AsyncReadExt;
+
+        let metrics = Arc::new(HostMetrics::new());
+        let router = limited_router(metrics.clone(), 1, 1);
+        let upstream = answering_with(StatusCode::OK).await;
+        routed_at(&router, upstream).await;
+        let port = serving(router.clone()).await;
+        let lease = router.prepare_suspension(&crate::test_support::app_id()).unwrap();
+        let mut queued = asking_for_a_stream(port).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while metrics.proxy.snapshot().in_flight != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let overload = asked(port, "GET / HTTP/1.0\r\nHost: app-1.apps.example.com\r\n\r\n").await;
+        assert!(overload.starts_with("HTTP/1.0 503 "), "{overload}");
+
+        let targets = renderable_routes(&[instance_record(|record| {
+            record.host_port = Some(upstream);
+            record.access = AccessPolicy::Jwt(crate::test_support::jwt::ed25519_policy());
+        })]);
+        router.apply(RouteTable::from_targets(&targets)).await;
+        drop(lease);
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(5), queued.read_to_string(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(answer.starts_with("HTTP/1.0 403 "), "{answer}");
+    }
+
+    #[tokio::test]
     async fn a_finished_response_keeps_host_and_app_capacity_until_its_upload_ends() {
         use tokio::io::AsyncWriteExt;
         for (host_limit, app_limit, upgrade) in [(1, 1, false), (1, 2, false), (2, 1, false), (1, 1, true)] {
@@ -1390,8 +1487,11 @@ mod tests {
             let router = limited_router(metrics.clone(), host_limit, app_limit);
             let (port, mut uploaded) = answering_before_the_upload_ends().await;
             routed_at(&router, port).await;
-            let proxy = serving(router).await;
+            let proxy = serving(router.clone()).await;
             let mut visitor = upload_answered_before_it_ended(proxy, upgrade).await;
+            assert!(router
+                .prepare_suspension(&crate::test_support::app_id())
+                .is_none());
             assert!(matches!(
                 uploaded.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
