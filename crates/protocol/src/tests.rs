@@ -356,6 +356,66 @@ fn activation_group_wire_values_are_typed_and_refuse_unknown_fields() {
 }
 
 #[test]
+fn activation_group_membership_is_validated_across_the_document() {
+    let mut duplicate_group = grouped_desired_json();
+    let mut group = duplicate_group["activationGroups"][0].clone();
+    group["maxActive"] = 2.into();
+    duplicate_group["activationGroups"]
+        .as_array_mut()
+        .unwrap()
+        .push(group);
+
+    let mut dangling_member = grouped_desired_json();
+    dangling_member
+        .as_object_mut()
+        .unwrap()
+        .remove("activationGroups");
+
+    let mut duplicate_app = grouped_desired_json();
+    let mut app = duplicate_app["instances"][0].clone();
+    app.as_object_mut().unwrap().remove("activationGroup");
+    duplicate_app["instances"].as_array_mut().unwrap().push(app);
+
+    for (document, reason) in [
+        (
+            duplicate_group,
+            "activation group test-group is declared more than once",
+        ),
+        (
+            dangling_member,
+            "app app-1 references undefined activation group test-group",
+        ),
+        (duplicate_app, "app app-1 is declared more than once"),
+    ] {
+        let error = serde_json::from_value::<HostDesiredState>(document).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn an_activation_group_reserves_places_for_running_members() {
+    let mut document = grouped_desired_json();
+    let mut pinned = document["instances"][0].clone();
+    pinned["appId"] = "pinned".into();
+    pinned["desiredState"] = "running".into();
+    pinned["config"]["ports"] = instance_json()["config"]["ports"].clone();
+
+    let mut stopped = pinned.clone();
+    stopped["appId"] = "stopped".into();
+    stopped["desiredState"] = "stopped".into();
+    document["instances"] = serde_json::json!([document["instances"][0], pinned, stopped]);
+
+    let parsed: HostDesiredState = serde_json::from_value(document.clone()).unwrap();
+    assert_eq!(parsed.instances.len(), 3);
+
+    document["instances"][2]["desiredState"] = "running".into();
+    let error = serde_json::from_value::<HostDesiredState>(document).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("activation group test-group has more running members than maxActive"));
+}
+
+#[test]
 fn grouped_on_request_apps_use_traffic_idle_without_raw_ports() {
     let validator = jsonschema::validator_for(&crate::schema::desired_state().to_value()).unwrap();
     let mut document = grouped_desired_json();
