@@ -11,6 +11,7 @@ pub fn to_reported_instance(record: &InstanceRecord) -> ReportedInstance {
         app_id: record.app_id.clone(),
         deployment_id: record.deployment_id.clone(),
         state: record.state,
+        pending_reason: record.pending_reason.filter(|_| record.is_activation_deferred()),
         host_port: record.host_port,
         guest_ipv4: record.guest_ipv4.clone(),
         layer_digests: record.layer_digests.clone(),
@@ -63,7 +64,7 @@ pub fn build_reported_state(inputs: ReportInputs<'_>) -> HostReportedState {
 mod tests {
     use super::*;
     use crate::test_support::*;
-    use protocol::AppId;
+    use protocol::{AppId, InstanceState, PendingReason};
 
     fn assembled(
         records: &[InstanceRecord],
@@ -107,6 +108,36 @@ mod tests {
         }
         let exited = to_reported_instance(&instance_record(|record| record.last_exit_code = Some(0)));
         assert_eq!(serde_json::to_value(&exited).unwrap()["lastExitCode"], 0);
+    }
+
+    #[test]
+    fn only_a_pending_deployment_waiting_for_its_group_reports_capacity_deferral() {
+        let mut record = instance_record(|record| {
+            record.state = InstanceState::Pending;
+            record.pending_reason = Some(PendingReason::ActivationGroupFull);
+        });
+        let deferred = to_reported_instance(&record);
+        let written = serde_json::to_value(&deferred).unwrap();
+        assert_eq!(written["pendingReason"], "activation-group-full");
+        assert_eq!(
+            serde_json::from_value::<ReportedInstance>(written).unwrap(),
+            deferred
+        );
+
+        for state in protocol::INSTANCE_STATES {
+            record.state = state;
+            assert_eq!(
+                to_reported_instance(&record).pending_reason,
+                (state == InstanceState::Pending).then_some(PendingReason::ActivationGroupFull)
+            );
+        }
+
+        record.state = InstanceState::Pending;
+        record.last_start_failure = Some(StateMessage::new("could not start the guest"));
+        assert_eq!(to_reported_instance(&record).pending_reason, None);
+        record.last_start_failure = None;
+        record.message = Some(StateMessage::new("this host is short of memory"));
+        assert_eq!(to_reported_instance(&record).pending_reason, None);
     }
 
     #[test]

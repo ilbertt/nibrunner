@@ -327,6 +327,13 @@
       "maxLength": 1024,
       "minLength": 1
     },
+    "PendingReason": {
+      "description": "Why a deployment is waiting before its first boot.",
+      "type": "string",
+      "enum": [
+        "activation-group-full"
+      ]
+    },
     "RegisteredCronJob": {
       "type": "object",
       "properties": {
@@ -548,6 +555,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/StateMessage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pendingReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PendingReason"
             },
             {
               "type": "null"

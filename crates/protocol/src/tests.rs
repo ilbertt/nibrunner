@@ -775,6 +775,7 @@ fn a_report_keeps_unknown_compute_null_and_omits_unknown_optional_details() {
         app_id: AppId::parse("app-1").unwrap(),
         deployment_id: DeploymentId::parse("dep-1").unwrap(),
         state: InstanceState::Running,
+        pending_reason: None,
         host_port: HostPort::new(21000).ok(),
         guest_ipv4: None,
         layer_digests: Vec::new(),
@@ -794,6 +795,7 @@ fn a_report_keeps_unknown_compute_null_and_omits_unknown_optional_details() {
     assert!(written.get("validatedAt").is_none());
     assert!(written.get("message").is_none());
     assert!(written.get("lastRestart").is_none());
+    assert!(written.get("pendingReason").is_none());
     assert_eq!(written["hostPort"], 21000);
 }
 
@@ -808,6 +810,7 @@ fn a_report_written_before_a_tenant_had_ever_restarted_still_reads_back() {
     });
     let read: ReportedInstance = serde_json::from_value(older).unwrap();
     assert_eq!(read.last_restart, None);
+    assert_eq!(read.pending_reason, None);
     assert_eq!(read.validated_at, None);
     assert_eq!(read.restart_count, 0);
 }
@@ -1195,6 +1198,7 @@ mod schema {
                 app_id: AppId::parse("app-1").unwrap(),
                 deployment_id: DeploymentId::parse("dep-1").unwrap(),
                 state: InstanceState::Running,
+                pending_reason: None,
                 host_port: HostPort::new(21000).ok(),
                 guest_ipv4: Some(Ipv4Address::parse("10.201.0.2").unwrap()),
                 layer_digests: vec![

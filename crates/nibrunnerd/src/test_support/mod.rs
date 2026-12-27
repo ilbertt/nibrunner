@@ -229,6 +229,7 @@ pub fn reported_instance(edit: impl FnOnce(&mut ReportedInstance)) -> ReportedIn
         app_id: app_id(),
         deployment_id: deployment_id(),
         state: InstanceState::Running,
+        pending_reason: None,
         host_port: None,
         guest_ipv4: None,
         layer_digests: Vec::new(),
