@@ -15,6 +15,7 @@ use protocol::{AppId, GuestPath};
 
 use crate::domain::filesystem::client::GuestFilesystemError;
 use crate::domain::filesystem::reader;
+use crate::domain::report::InstanceRecord;
 use crate::host::Host;
 use crate::ports::{WakeFailure, WakeRefusal};
 
@@ -207,14 +208,7 @@ fn asked_for<B>(request: &Request<B>) -> Result<(AppId, GuestPath), Refusal> {
     Ok((app_id, path))
 }
 
-/// A listing reaches the guest the way a request does: an app that is asleep, or being written
-/// out, is woken first, and asking counts as having been used — so the pass that decides what is
-/// quiet does not snapshot a guest out from under the listing it is answering.
-async fn list(
-    host: &Arc<Host>,
-    app_id: &AppId,
-    path: &GuestPath,
-) -> Result<protocol::DirectoryListing, Refusal> {
+async fn record_for_listing(host: &Host, app_id: &AppId) -> Result<InstanceRecord, Refusal> {
     let record = host.state.record(app_id).await.ok_or_else(|| Refusal::NotHere {
         app_id: app_id.clone(),
     })?;
@@ -223,12 +217,31 @@ async fn list(
             app_id: app_id.clone(),
         });
     }
-    host.state.mark_active(app_id, crate::clock::now_ms()).await;
-    if record.is_idle() || host.state.is_snapshotting(app_id).await {
+    Ok(record)
+}
+
+async fn list(
+    host: &Arc<Host>,
+    app_id: &AppId,
+    path: &GuestPath,
+) -> Result<protocol::DirectoryListing, Refusal> {
+    let (_activity, needs_wake) = {
+        let _transition = host.state.transition(app_id).await;
+        let record = record_for_listing(host, app_id).await?;
+        let activity = host.state.guest_activity(app_id);
+        host.state.mark_active(app_id, crate::clock::now_ms()).await;
+        (
+            activity,
+            record.is_idle() || host.state.is_snapshotting(app_id).await,
+        )
+    };
+    if needs_wake {
         host.waker
             .wake(app_id)
             .await
             .map_err(|refusal| Refusal::from((app_id.clone(), refusal)))?;
+        let _transition = host.state.transition(app_id).await;
+        record_for_listing(host, app_id).await?;
     }
     Ok(reader::list(host, app_id, path).await?)
 }
@@ -569,6 +582,68 @@ mod tests {
             .unwrap_err();
         assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(refusal.to_string().contains("no microVM is running"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_waits_for_sleep_and_holds_activity_through_wake_and_read() {
+        use guest_contract::filesystem::{encode_request, GuestFilesystemRequest};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        struct WakeSleeping(crate::state::SharedState);
+
+        #[async_trait::async_trait]
+        impl crate::ports::Waker for WakeSleeping {
+            async fn wake(&self, app_id: &AppId) -> Result<(), WakeRefusal> {
+                let _transition = self.0.transition(app_id).await;
+                assert!(self.0.has_guest_activity(app_id));
+                self.0
+                    .update_record(app_id, |record| record.state = protocol::InstanceState::Running)
+                    .await;
+                Ok(())
+            }
+        }
+
+        let (mut host, _directory, listener) = guest_connections::host().await;
+        Arc::get_mut(&mut host.host).unwrap().waker = Arc::new(WakeSleeping(host.state.clone()));
+        let id = app_id();
+        let path = GuestPath::parse("/").unwrap();
+        let transition = host.state.transition(&id).await;
+        let mut listing = Box::pin(list(host.arc(), &id, &path));
+        assert!(futures::poll!(listing.as_mut()).is_pending());
+        assert!(!host.state.has_guest_activity(&id));
+
+        host.state
+            .update_record(&id, |record| record.state = protocol::InstanceState::Idle)
+            .await;
+        drop(transition);
+        let mut guest = tokio::select! {
+            result = &mut listing => panic!("the listing finished before the guest answered: {result:?}"),
+            guest = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut wire = BufReader::new(stream);
+                let mut connect = String::new();
+                wire.read_line(&mut connect).await.unwrap();
+                assert_eq!(
+                    connect,
+                    guest_contract::vsock::connect_request(guest_contract::vsock::GUEST_FILESYSTEM_VSOCK_PORT)
+                );
+                wire.write_all(b"OK 1234\n").await.unwrap();
+                let expected = encode_request(&GuestFilesystemRequest::List { path: path.clone() });
+                let mut request = vec![0; expected.len()];
+                wire.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, expected);
+                wire
+            } => guest,
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                panic!("the listing did not reach the guest");
+            }
+        };
+
+        assert!(host.state.has_guest_activity(&id));
+        assert!(futures::poll!(Box::pin(host.state.transition(&id)).as_mut()).is_ready());
+        drop(listing);
+        assert!(!host.state.has_guest_activity(&id));
+        assert_eq!(guest.read(&mut [0]).await.unwrap(), 0);
     }
 
     async fn asked_over(socket_path: &Path, uri: &str) -> (StatusCode, serde_json::Value) {
