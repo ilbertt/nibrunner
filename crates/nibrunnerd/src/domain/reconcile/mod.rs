@@ -79,30 +79,52 @@ async fn sync_desired(host: &Host, desired: &HostDesiredState) {
     }
 }
 
-async fn apply_stops(host: &Host, plan: &ReconcilePlan) {
+fn retain_app_work(plan: &mut ReconcilePlan, keep: impl Fn(&protocol::AppId) -> bool) {
+    plan.instances.retain(|action| {
+        let app = match action {
+            InstancePlan::Stop { app_id, .. }
+            | InstancePlan::Forget { app_id }
+            | InstancePlan::None { app_id } => app_id,
+            InstancePlan::Start { desired }
+            | InstancePlan::Hold { desired }
+            | InstancePlan::Recover { desired }
+            | InstancePlan::Replace { desired }
+            | InstancePlan::Sleep { desired } => &desired.app_id,
+        };
+        keep(app)
+    });
+    plan.volumes.retain(|action| match action {
+        VolumePlan::Provision { desired }
+        | VolumePlan::Teardown { desired }
+        | VolumePlan::Blocked { desired, .. } => keep(&desired.app_id),
+        VolumePlan::Detach { app_id, .. } => keep(app_id),
+        VolumePlan::None { .. } => true,
+    });
+}
+
+async fn apply_stops(host: &Host, plan: &ReconcilePlan) -> BTreeSet<protocol::AppId> {
+    let mut still_running = BTreeSet::new();
     for action in &plan.instances {
-        let app_id = match action {
-            InstancePlan::Stop { app_id, .. } | InstancePlan::Forget { app_id } => app_id,
-            InstancePlan::Replace { desired } | InstancePlan::Recover { desired } => &desired.app_id,
+        let (app_id, reason) = match action {
+            InstancePlan::Stop { app_id, reason } => (app_id, Some(*reason)),
+            InstancePlan::Replace { desired } => (&desired.app_id, Some(InstanceStopReason::Superseded)),
+            InstancePlan::Recover { desired } => (&desired.app_id, Some(InstanceStopReason::VolumeLost)),
+            InstancePlan::Forget { app_id } => (app_id, None),
             _ => continue,
         };
         let _transition = host.state.transition(app_id).await;
-        match action {
-            InstancePlan::Stop { app_id, reason } => {
-                instances::stop_instance(host, app_id, reason.as_str()).await;
+        if let Some(reason) = reason {
+            if !instances::stop_instance(host, app_id, reason.as_str()).await {
+                still_running.insert(app_id.clone());
+                continue;
             }
+        }
+        match action {
             InstancePlan::Replace { desired } => {
-                instances::stop_instance(host, &desired.app_id, InstanceStopReason::Superseded.as_str())
-                    .await;
                 let _ = host.vms.discard(&desired.app_id).await;
                 host.state.drop_record(&desired.app_id).await;
             }
             InstancePlan::Recover { desired } => {
-                // Same clean teardown as a replacement — stop, discard, forget the record — so the
-                // start below is a fresh boot that re-attaches the volume, rather than a wake onto
-                // the snapshot whose disk is already dead. The slot (and its device) is kept.
-                instances::stop_instance(host, &desired.app_id, InstanceStopReason::VolumeLost.as_str())
-                    .await;
                 let _ = host.vms.discard(&desired.app_id).await;
                 host.state.drop_record(&desired.app_id).await;
             }
@@ -119,6 +141,7 @@ async fn apply_stops(host: &Host, plan: &ReconcilePlan) {
             _ => {}
         }
     }
+    still_running
 }
 
 async fn apply_sleeps(host: &Host, plan: &ReconcilePlan) {
@@ -223,26 +246,7 @@ pub async fn reconcile(host: &Arc<Host>, desired: &HostDesiredState, trigger: Tr
     let observed = observe(host, desired).await;
     let mut plan = plan_reconcile(desired, &observed);
     if let Some(customer) = &host.customer_volumes {
-        plan.instances.retain(|action| {
-            let app = match action {
-                InstancePlan::Stop { app_id, .. }
-                | InstancePlan::Forget { app_id }
-                | InstancePlan::None { app_id } => app_id,
-                InstancePlan::Start { desired }
-                | InstancePlan::Hold { desired }
-                | InstancePlan::Recover { desired }
-                | InstancePlan::Replace { desired }
-                | InstancePlan::Sleep { desired } => &desired.app_id,
-            };
-            !customer.migrating(app)
-        });
-        plan.volumes.retain(|action| match action {
-            VolumePlan::Provision { desired }
-            | VolumePlan::Teardown { desired }
-            | VolumePlan::Blocked { desired, .. } => !customer.migrating(&desired.app_id),
-            VolumePlan::Detach { app_id, .. } => !customer.migrating(app_id),
-            VolumePlan::None { .. } => true,
-        });
+        retain_app_work(&mut plan, |app| !customer.migrating(app));
     }
     host.state
         .modify(|snapshot| snapshot.deferred_work = plan.has_deferred_work())
@@ -252,7 +256,10 @@ pub async fn reconcile(host: &Arc<Host>, desired: &HostDesiredState, trigger: Tr
 
     let prefetch = instances::prefetch_layers(host, &plan);
     let stops = apply_stops(host, &plan);
-    tokio::join!(prefetch, stops);
+    let (_, still_running) = tokio::join!(prefetch, stops);
+    if !still_running.is_empty() {
+        retain_app_work(&mut plan, |app| !still_running.contains(app));
+    }
 
     volumes::apply_volumes(host, &plan, &observed, desired, trigger).await;
     apply_sleeps(host, &plan).await;
@@ -388,6 +395,33 @@ mod tests {
         drop(transition);
         stopping.await;
         assert_eq!(host.vms.calls(), vec![VmCall::Stop, VmCall::Discard]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_keeps_the_old_guest_and_defers_its_replacement() {
+        let _serial = ONE_HOST_AT_A_TIME.lock().await;
+        let host = test_host().await;
+        let old = instance_record(|record| {
+            record.deployment_id = protocol::DeploymentId::parse("old").unwrap();
+            record.state = InstanceState::Running;
+        });
+        host.state.put_record(old.clone()).await;
+        host.vms.set_status(running_vm());
+        host.vms.stop_error(Some(VmError::Host("still running".into())));
+
+        reconcile(host.arc(), &running_app(), Trigger::Change).await;
+
+        let retained = host.state.record(&old.app_id).await.unwrap();
+        assert_eq!(retained.deployment_id, old.deployment_id);
+        assert_eq!(retained.state, InstanceState::Stopping);
+        assert_eq!(host.vms.calls(), vec![VmCall::Stop]);
+
+        host.vms.stop_error(None);
+        reconcile(host.arc(), &running_app(), Trigger::Tick).await;
+        assert_eq!(
+            host.vms.calls(),
+            vec![VmCall::Stop, VmCall::Stop, VmCall::Discard, VmCall::Boot]
+        );
     }
 
     fn stopped_vm() -> VmStatus {

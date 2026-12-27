@@ -132,7 +132,7 @@ async fn settled(host: &Host, app_id: &AppId, reason: &str) {
     }
 }
 
-pub async fn stop_instance(host: &Host, app_id: &AppId, reason: &str) {
+pub async fn stop_instance(host: &Host, app_id: &AppId, reason: &str) -> bool {
     host.cron_runs.stop(app_id).await;
     if let Err(error) = host.cron_execution.stop(app_id).await {
         tracing::warn!(%app_id, %error, "cron workers could not stop their runs before stopping the guest");
@@ -148,7 +148,10 @@ pub async fn stop_instance(host: &Host, app_id: &AppId, reason: &str) {
     settled(host, app_id, reason).await;
     match host.vms.stop(app_id).await {
         Ok(()) => tracing::info!(%app_id, reason, "instance stopped"),
-        Err(error) => tracing::error!(%app_id, reason, error = %error.message(), "instance stop failed"),
+        Err(error) => {
+            tracing::error!(%app_id, reason, error = %error.message(), "instance stop failed");
+            return false;
+        }
     }
     host.state
         .update_record(app_id, |record| {
@@ -156,6 +159,7 @@ pub async fn stop_instance(host: &Host, app_id: &AppId, reason: &str) {
             record.start_attempts = NO_START_ATTEMPTS;
         })
         .await;
+    true
 }
 
 /// Puts the microVM to sleep and says how that went; nothing when there was no microVM to put
