@@ -336,7 +336,17 @@ impl VmProcesses {
                 });
             }
         }
-        let mut child = command.spawn()?;
+        let child = command.spawn()?;
+        self.record_launch(app_id, child, jail, guest_image_version).await
+    }
+
+    async fn record_launch(
+        &self,
+        app_id: &AppId,
+        mut child: tokio::process::Child,
+        jail: &super::jailer::Jail,
+        guest_image_version: &str,
+    ) -> std::io::Result<VmRecord> {
         let pid = child.id().map(|pid| pid as i32).unwrap_or(-1);
         let record = VmRecord {
             app_id: app_id.clone(),
@@ -350,7 +360,11 @@ impl VmProcesses {
             jail_root: Some(jail.root.clone()),
             jail_uid: Some(jail.uid),
         };
-        self.write_record(&record)?;
+        if let Err(error) = self.write_record(&record) {
+            // Without the launch record a later pass cannot find or stop this VMM.
+            child.kill().await?;
+            return Err(error);
+        }
 
         let processes = Self {
             runtime_dir: self.runtime_dir.clone(),
@@ -872,6 +886,25 @@ mod tests {
             .await
             .is_err());
         assert!(processes.read_record(&app_id()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_cannot_be_recorded_is_reaped_before_the_launch_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let processes = processes(directory.path());
+        std::fs::create_dir(processes.record_path(&app_id())).unwrap();
+        let jail = crate::adapters::vm::jailer::Jail::for_testing(directory.path().into());
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let result = processes
+            .record_launch(&app_id(), child, &jail, "test-image")
+            .await;
+        assert!(result.is_err());
+        assert!(!is_alive(pid));
     }
 
     #[tokio::test]
