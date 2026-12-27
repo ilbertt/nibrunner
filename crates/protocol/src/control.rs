@@ -1,5 +1,6 @@
 #[cfg(feature = "schema")]
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
 #[cfg(feature = "schema")]
@@ -531,7 +532,8 @@ pub struct ActivationGroup {
 /// `paths.desired_state_file` names and converges on every change to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", schemars(!try_from))]
+#[serde(rename_all = "camelCase", try_from = "HostDesiredStateFields")]
 pub struct HostDesiredState {
     pub host_id: HostId,
     /// What whoever wrote this document calls this version of it, carried back in the report as
@@ -548,6 +550,78 @@ pub struct HostDesiredState {
     /// is under development.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activation_groups: Vec<ActivationGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostDesiredStateFields {
+    host_id: HostId,
+    revision: Revision,
+    volumes: Vec<DesiredVolume>,
+    instances: Vec<DesiredInstance>,
+    checkpoints: Vec<DesiredCheckpoint>,
+    exports: Vec<DesiredExport>,
+    #[serde(default)]
+    activation_groups: Vec<ActivationGroup>,
+}
+
+impl TryFrom<HostDesiredStateFields> for HostDesiredState {
+    type Error = InvalidValue;
+
+    fn try_from(fields: HostDesiredStateFields) -> Result<Self, Self::Error> {
+        validate_activation_groups(&fields.activation_groups, &fields.instances)?;
+        Ok(Self {
+            host_id: fields.host_id,
+            revision: fields.revision,
+            volumes: fields.volumes,
+            instances: fields.instances,
+            checkpoints: fields.checkpoints,
+            exports: fields.exports,
+            activation_groups: fields.activation_groups,
+        })
+    }
+}
+
+fn validate_activation_groups(
+    groups: &[ActivationGroup],
+    instances: &[DesiredInstance],
+) -> Result<(), InvalidValue> {
+    let mut remaining = HashMap::with_capacity(groups.len());
+    for group in groups {
+        if remaining.insert(&group.id, group.max_active.get()).is_some() {
+            return Err(InvalidValue::new_public(&format!(
+                "activation group {} is declared more than once",
+                group.id,
+            )));
+        }
+    }
+
+    let mut apps = HashSet::new();
+    for instance in instances {
+        if !groups.is_empty() && !apps.insert(&instance.app_id) {
+            return Err(InvalidValue::new_public(&format!(
+                "app {} is declared more than once in a document with activation groups",
+                instance.app_id,
+            )));
+        }
+        let Some(group_id) = &instance.activation_group else {
+            continue;
+        };
+        let available = remaining.get_mut(group_id).ok_or_else(|| {
+            InvalidValue::new_public(&format!(
+                "app {} references undefined activation group {group_id}",
+                instance.app_id,
+            ))
+        })?;
+        if instance.desired_state == DesiredInstanceState::Running {
+            *available = available.checked_sub(1).ok_or_else(|| {
+                InvalidValue::new_public(&format!(
+                    "activation group {group_id} has more running members than maxActive",
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// A tenant restart as the host heard of it: what the guest said, and when it said it.
