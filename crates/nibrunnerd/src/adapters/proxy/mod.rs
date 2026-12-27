@@ -11,6 +11,7 @@ pub mod pem;
 mod public_dns;
 pub mod router;
 pub mod stream_activator;
+mod suspension;
 pub mod worker;
 
 pub use datagram_activator::DatagramActivator;
