@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use protocol::{AppId, DesiredInstance, DesiredInstanceState, InstanceState};
 use tokio::sync::broadcast;
+use tracing::instrument::WithSubscriber;
 
 use crate::domain::health::is_within_grace_period;
 use crate::domain::health::probe::probe_instance;
@@ -11,13 +13,19 @@ use crate::domain::metrics::start_capacity::Caller;
 use crate::domain::metrics::HostMetrics;
 use crate::domain::report::capacity::{committed_resources, memory_shortfall_mib};
 use crate::host::Host;
-use crate::ports::{Vmm, WakeFailure, WakeRefusal, Waker};
+use crate::ports::{Vmm, WakeFailure, WakeOutcome, WakeRefusal, Waker};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(5);
 const CAPACITY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Outcome = Result<(), WakeRefusal>;
-type Coalescing = BTreeMap<AppId, (broadcast::Sender<Outcome>, u64)>;
+struct SharedWake {
+    sender: broadcast::Sender<Outcome>,
+    joined: u64,
+    restoring: bool,
+}
+
+type Coalescing = BTreeMap<AppId, SharedWake>;
 type InFlight = Mutex<Coalescing>;
 
 pub struct QueuedWaker {
@@ -75,16 +83,17 @@ fn lock(in_flight: &InFlight) -> std::sync::MutexGuard<'_, Coalescing> {
     in_flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[derive(Clone)]
 pub struct AppWaker {
     host: Arc<Host>,
-    in_flight: InFlight,
+    in_flight: Arc<InFlight>,
 }
 
 impl AppWaker {
     pub fn new(host: Arc<Host>) -> Arc<Self> {
         Arc::new(Self {
             host,
-            in_flight: Mutex::new(BTreeMap::new()),
+            in_flight: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -111,9 +120,12 @@ impl AppWaker {
         })
     }
 
-    async fn boot(&self, app_id: &AppId) -> Outcome {
+    async fn boot(&self, wake: &InFlightWake) -> Outcome {
+        let app_id = &wake.app_id;
         let started = Instant::now();
-        let transition = self.host.state.transition(app_id).await;
+        let transition = wake
+            .while_waited(async { Ok(self.host.state.transition(app_id).await) })
+            .await?;
         if self
             .host
             .customer_volumes
@@ -166,7 +178,7 @@ impl AppWaker {
             })
         {
             drop(transition);
-            return self.hold(app_id, &wanted).await;
+            return wake.while_waited(self.hold(app_id, &wanted)).await;
         }
         if let Some(refusal) = self.refusal_for_room(app_id, &wanted.config.resources).await {
             if let WakeRefusal::NoRoom { shortfall_mib } = &refusal {
@@ -183,9 +195,15 @@ impl AppWaker {
             return Err(refusal);
         }
 
+        wake.begin_restore()?;
         let outcome = crate::domain::reconcile::instances::resume_instance(&self.host, &wanted).await?;
+        wake.finish_restore();
         drop(transition);
 
+        wake.while_waited(self.ready(app_id, started, outcome)).await
+    }
+
+    async fn ready(&self, app_id: &AppId, started: Instant, outcome: WakeOutcome) -> Outcome {
         let Some(record) = self.host.state.record(app_id).await else {
             return Err(WakeRefusal::Failed {
                 kind: WakeFailure::WouldNotStart,
@@ -235,7 +253,7 @@ impl AppWaker {
             .metrics
             .sleep_wake
             .woken(app_id, outcome, started.elapsed(), ready);
-        let joined = lock(&self.in_flight).get(app_id).map_or(0, |(_, count)| *count);
+        let joined = lock(&self.in_flight).get(app_id).map_or(0, |wake| wake.joined);
         tracing::debug!(
             %app_id,
             outcome = outcome.as_str(),
@@ -287,7 +305,7 @@ impl AppWaker {
                         None => false,
                     };
                     if answered {
-                        let joined = lock(&self.in_flight).get(app_id).map_or(0, |(_, count)| *count);
+                        let joined = lock(&self.in_flight).get(app_id).map_or(0, |wake| wake.joined);
                         tracing::debug!(
                             %app_id,
                             waited_ms = arrived.elapsed().as_millis(),
@@ -316,94 +334,110 @@ impl AppWaker {
     }
 }
 
-enum Role<'a> {
-    Follower(broadcast::Receiver<Outcome>),
-    Leader(Leader<'a>),
+fn abandoned() -> WakeRefusal {
+    WakeRefusal::Failed {
+        kind: WakeFailure::Abandoned,
+        reason: "the wake was abandoned".into(),
+    }
 }
 
-/// A leader owns its app's `in_flight` entry until it broadcasts the boot's outcome to the
-/// followers. Should the leader's future be dropped before then — its caller gave up mid-boot —
-/// the entry is still released and the followers told, so the next wake of this app leads a fresh
-/// one instead of subscribing to a sender that would never fire.
-struct Leader<'a> {
-    in_flight: &'a InFlight,
-    app_id: &'a AppId,
-    settled: bool,
+struct InFlightWake {
+    in_flight: Arc<InFlight>,
+    app_id: AppId,
+    sender: broadcast::Sender<Outcome>,
 }
 
-impl<'a> Leader<'a> {
-    fn new(in_flight: &'a InFlight, app_id: &'a AppId) -> Self {
-        Self {
-            in_flight,
-            app_id,
-            settled: false,
+impl InFlightWake {
+    fn begin_restore(&self) -> Outcome {
+        let mut wakes = lock(&self.in_flight);
+        let wake = wakes
+            .get_mut(&self.app_id)
+            .filter(|wake| wake.sender.same_channel(&self.sender) && self.sender.receiver_count() > 0)
+            .ok_or_else(abandoned)?;
+        wake.restoring = true;
+        Ok(())
+    }
+
+    fn finish_restore(&self) {
+        if let Some(wake) = lock(&self.in_flight).get_mut(&self.app_id) {
+            wake.restoring = false;
         }
     }
 
-    fn settle(mut self, outcome: Outcome) {
-        self.broadcast(outcome);
-        self.settled = true;
+    async fn while_waited<T>(
+        &self,
+        future: impl Future<Output = Result<T, WakeRefusal>>,
+    ) -> Result<T, WakeRefusal> {
+        tokio::select! {
+            biased;
+            () = self.sender.closed() => Err(abandoned()),
+            result = future => result,
+        }
     }
 
-    fn broadcast(&self, outcome: Outcome) {
-        if let Some((sender, _)) = lock(self.in_flight).remove(self.app_id) {
-            let _ = sender.send(outcome);
+    fn remove(&self) -> Option<SharedWake> {
+        let mut wakes = lock(&self.in_flight);
+        if wakes.get(&self.app_id)?.sender.same_channel(&self.sender) {
+            wakes.remove(&self.app_id)
+        } else {
+            None
         }
     }
 }
 
-impl Drop for Leader<'_> {
+impl Drop for InFlightWake {
     fn drop(&mut self) {
-        if !self.settled {
-            self.broadcast(Err(WakeRefusal::Failed {
-                kind: WakeFailure::Abandoned,
-                reason: "the wake was abandoned".into(),
-            }));
-        }
+        self.remove();
     }
 }
 
 #[async_trait::async_trait]
 impl Waker for AppWaker {
-    async fn wake(&self, app_id: &AppId) -> Result<(), WakeRefusal> {
+    async fn wake(&self, app_id: &AppId) -> Outcome {
         let started = Instant::now();
-        let role = {
+        let (mut waiting, joined) = {
             let mut in_flight = lock(&self.in_flight);
             match in_flight.get_mut(app_id) {
-                Some((sender, count)) => {
-                    *count += 1;
-                    Role::Follower(sender.subscribe())
+                // A restore outlives its callers. An abandoned probe may still be polling an old port.
+                Some(wake) if wake.restoring || wake.sender.receiver_count() > 0 => {
+                    wake.joined += 1;
+                    (wake.sender.subscribe(), true)
                 }
-                None => {
-                    let (sender, _) = broadcast::channel(1);
-                    in_flight.insert(app_id.clone(), (sender, 0));
-                    Role::Leader(Leader::new(&self.in_flight, app_id))
+                _ => {
+                    let (sender, waiting) = broadcast::channel(1);
+                    in_flight.insert(
+                        app_id.clone(),
+                        SharedWake {
+                            sender: sender.clone(),
+                            joined: 0,
+                            restoring: false,
+                        },
+                    );
+                    let wake = InFlightWake {
+                        in_flight: self.in_flight.clone(),
+                        app_id: app_id.clone(),
+                        sender,
+                    };
+                    let waker = self.clone();
+                    tokio::spawn(
+                        async move {
+                            let outcome = waker.boot(&wake).await;
+                            if let Some(shared) = wake.remove() {
+                                if let Err(refusal) = &outcome {
+                                    waker.host.metrics.sleep_wake.wake_refused(refusal);
+                                }
+                                let _ = shared.sender.send(outcome);
+                            }
+                        }
+                        .with_current_subscriber(),
+                    );
+                    (waiting, false)
                 }
             }
         };
-        let metrics = &self.host.metrics.sleep_wake;
-        match role {
-            Role::Follower(mut waiting) => {
-                let outcome = match waiting.recv().await {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(WakeRefusal::Failed {
-                        kind: WakeFailure::Abandoned,
-                        reason: "the wake was abandoned".into(),
-                    }),
-                };
-                metrics.woke(started.elapsed(), true);
-                outcome
-            }
-            Role::Leader(leader) => {
-                let outcome = self.boot(app_id).await;
-                if let Err(refusal) = &outcome {
-                    metrics.wake_refused(refusal);
-                }
-                metrics.woke(started.elapsed(), false);
-                leader.settle(outcome.clone());
-                outcome
-            }
-        }
+        let outcome = waiting.recv().await.unwrap_or_else(|_| Err(abandoned()));
+        self.host.metrics.sleep_wake.woke(started.elapsed(), joined);
+        outcome
     }
 }
 
@@ -652,19 +686,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_leader_dropped_mid_boot_does_not_wedge_the_next_wake() {
+    async fn cancelling_the_request_that_started_a_restore_keeps_the_same_wake_for_followers() {
         let host = test_host().await;
         host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
         host.state.modify(|snapshot| snapshot.isolated = true).await;
+        let port = listening().await;
         host.state
             .put_record(instance_record(|record| {
                 record.on_request = true;
                 record.state = InstanceState::Idle;
                 record.guest_ipv4 = Some(crate::domain::health::probe::loopback());
-                record.http_port = protocol::HttpPort::new(1).unwrap();
-                let probe = record.health_check.probe_mut().unwrap();
-                probe.grace_period_ms = 200;
-                probe.timeout_ms = 50;
+                record.http_port = port;
+                record.health_check = protocol::HealthCheck::BootCompleted;
             }))
             .await;
         let on_request =
@@ -675,29 +708,85 @@ mod tests {
             .accept(desired_state(|state| state.instances = vec![on_request]));
 
         let waker = AppWaker::new(host.arc().clone());
+        let app = app_id();
+        let allocator = host.allocator.lock().await;
+        let mut leader = Box::pin(waker.wake(&app));
+        assert!(futures::poll!(&mut leader).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while futures::poll!(Box::pin(host.state.transition(&app))).is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the restore owns the transition while waiting for a slot");
 
-        // The leader's caller gives up while the boot is still probing an unanswered port.
-        let abandoned = tokio::time::timeout(Duration::from_millis(40), waker.wake(&app_id())).await;
-        assert!(
-            abandoned.is_err(),
-            "the leader should still be booting when its caller gives up"
+        drop(leader);
+        let mut follower = Box::pin(waker.wake(&app));
+        assert!(futures::poll!(&mut follower).is_pending());
+        assert!(futures::poll!(Box::pin(host.state.transition(&app))).is_pending());
+        let mut late = Box::pin(waker.wake(&app));
+        assert!(futures::poll!(&mut late).is_pending());
+        drop(allocator);
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), futures::future::join(follower, late))
+                .await
+                .unwrap(),
+            (Ok(()), Ok(()))
         );
+        assert_eq!(host.vms.calls(), vec![crate::ports::VmCall::Wake]);
+        let record = host.state.record(&app).await.unwrap();
+        assert_eq!(record.state, InstanceState::Starting);
+        assert!(record.started_at.is_some());
+    }
 
-        // The next request must lead its own wake rather than subscribe to the abandoned leader's
-        // sender, which would never fire. A regression hangs here until the generous timeout.
-        let next = tokio::time::timeout(Duration::from_secs(2), waker.wake(&app_id()))
+    #[tokio::test]
+    async fn readiness_waits_end_when_the_last_request_is_cancelled() {
+        for mode in [DesiredInstanceState::Running, DesiredInstanceState::OnRequest] {
+            let host = test_host().await;
+            host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
+            host.state.modify(|snapshot| snapshot.isolated = true).await;
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let port = protocol::HttpPort::new(listener.local_addr().unwrap().port()).unwrap();
+            let mut record = booted(port, 0);
+            record.health_check = protocol::HealthCheck::Http {
+                path: "/".into(),
+                probe: protocol::Probe {
+                    grace_period_ms: 60_000,
+                    timeout_ms: 60_000,
+                    ..TCP_HEALTH_CHECK.probe().clone()
+                },
+            };
+            if mode == DesiredInstanceState::OnRequest {
+                record.on_request = true;
+                record.state = InstanceState::Idle;
+                record.started_at = None;
+            }
+            host.state.put_record(record).await;
+            let wanted = desired_instance(|instance| instance.desired_state = mode);
+            host.cache.lock().await.accept(desired_state(|state| {
+                state.instances = vec![wanted];
+            }));
+
+            let waker = AppWaker::new(host.arc().clone());
+            let app = app_id();
+            let mut request = Box::pin(waker.wake(&app));
+            assert!(futures::poll!(&mut request).is_pending());
+            let _probe = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("the wake started probing for readiness")
+                .unwrap();
+            drop(request);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while lock(&waker.in_flight).contains_key(&app) {
+                    tokio::task::yield_now().await;
+                }
+            })
             .await
-            .expect("a dropped leader wedged the next wake");
-        assert!(
-            matches!(
-                next,
-                Err(WakeRefusal::Failed {
-                    kind: WakeFailure::NeverAnswered,
-                    ..
-                })
-            ),
-            "{next:?}"
-        );
+            .expect("the readiness wait was removed while its probe was pending");
+        }
     }
 
     #[tokio::test]
