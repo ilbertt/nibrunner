@@ -5,7 +5,7 @@ use protocol::{
     AppId, DesiredInstance, DesiredInstanceState, InstanceState, StateMessage, VolumeId, VolumeState,
 };
 
-use crate::adapters::vm::{VmExit, VmStatus, UNKNOWN_VM};
+use crate::adapters::vm::{VmExit, VmStatus};
 use crate::clock::{now_ms, now_timestamp};
 use crate::domain::activation::SleepReason;
 use crate::domain::backoff::{is_ready_to_retry, next_attempt_window, BackoffPolicy, NO_START_ATTEMPTS};
@@ -449,7 +449,9 @@ fn record_kvm_entry_failure(record: &mut InstanceRecord, metrics: &HealthMetrics
 pub async fn start_instance(host: &Host, desired: &DesiredInstance) {
     let _transition = host.state.transition(&desired.app_id).await;
     let statuses = host.vms.statuses(std::slice::from_ref(&desired.app_id)).await;
-    let status = statuses.get(&desired.app_id).copied().unwrap_or(UNKNOWN_VM);
+    let Some(status) = statuses.get(&desired.app_id).copied() else {
+        return;
+    };
     let record = host
         .state
         .record(&desired.app_id)
@@ -707,7 +709,10 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
     };
 
     let status = host.vms.statuses(std::slice::from_ref(&desired.app_id)).await;
-    if status.get(&desired.app_id).copied().unwrap_or(UNKNOWN_VM).active {
+    let status = status
+        .get(&desired.app_id)
+        .ok_or_else(|| would_not_start("the microVM status could not be verified".into()))?;
+    if status.active {
         return Ok(WakeOutcome::AlreadyRunning);
     }
     let _starting = host.state.guest_start(&desired.app_id);
@@ -843,7 +848,9 @@ pub async fn refresh_states(host: &Arc<Host>) {
     let mut settling = Vec::new();
     for record in snapshot.records.values().cloned() {
         let host = host.clone();
-        let status = statuses.get(&record.app_id).copied().unwrap_or(UNKNOWN_VM);
+        let Some(status) = statuses.get(&record.app_id).copied() else {
+            continue;
+        };
         let due = now
             >= snapshot
                 .next_probe_at_ms
@@ -1482,7 +1489,7 @@ mod tests {
             started_this_boot: true,
             kvm_entry_failure: true,
             exit: Some(VmExit::Code(0)),
-            ..UNKNOWN_VM
+            ..crate::adapters::vm::UNKNOWN_VM
         });
         start_instance(&host, &app).await;
         assert!(host.vms.calls().is_empty());
@@ -1583,7 +1590,7 @@ mod tests {
             active: true,
             loaded: true,
             started_this_boot: true,
-            ..UNKNOWN_VM
+            ..crate::adapters::vm::UNKNOWN_VM
         };
         settle(host.arc(), replacement, active, false, false, now_ms()).await;
         let running = host.state.record(&app_id()).await.unwrap();
