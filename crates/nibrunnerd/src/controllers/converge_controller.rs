@@ -36,7 +36,7 @@ impl ConvergeController {
         let Some(accepted) = self.host.accepted_document().await else {
             return false;
         };
-        if !self.supports_volume_storage(&accepted.desired).await {
+        if !self.supports_desired_state(&accepted.desired).await {
             return false;
         }
         let Ok(Some(changes)) = self.accept(&accepted.desired).await else {
@@ -61,7 +61,7 @@ impl ConvergeController {
     pub async fn converge_once(&self) -> bool {
         match crate::desired::read_desired_state(&self.host.config.desired_state_file) {
             Ok(Some(document)) => {
-                if !self.supports_volume_storage(&document.desired).await {
+                if !self.supports_desired_state(&document.desired).await {
                     return false;
                 }
                 // Taken up before anything is converged on, and whether or not the ask moved: a
@@ -114,6 +114,21 @@ impl ConvergeController {
         };
         self.reconcile(&desired, trigger).await;
         true
+    }
+
+    async fn supports_desired_state(&self, desired: &HostDesiredState) -> bool {
+        if !desired.activation_groups.is_empty()
+            || desired
+                .instances
+                .iter()
+                .any(|instance| instance.activation_group.is_some())
+        {
+            let reason = "this host cannot enforce activation groups";
+            tracing::warn!(reason);
+            self.note_refusal(reason.to_owned()).await;
+            return false;
+        }
+        self.supports_volume_storage(desired).await
     }
 
     async fn supports_volume_storage(&self, desired: &HostDesiredState) -> bool {
@@ -271,6 +286,37 @@ mod tests {
             Some(next.revision.clone())
         );
         assert_eq!(restarted.accepted_document().await.unwrap().desired, next);
+    }
+
+    #[tokio::test]
+    async fn unsupported_activation_groups_never_replace_the_last_accepted_document_or_start_on_replay() {
+        let host = test_host().await;
+        let previous = accepted_document(desired_state(|_| {}));
+        host.remember_accepted_document(&previous).await.unwrap();
+        let mut grouped = desired_state(|_| {});
+        grouped.activation_groups.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "g-7",
+                "maxActive": 2,
+                "eviction": { "kind": "lru" }
+            }))
+            .unwrap(),
+        );
+        write_desired_state(&host.config.desired_state_file, &grouped);
+        let mut reconciler = MockReconcileService::new();
+        reconciler.expect_reconcile().never();
+        let controller = controller(&host, reconciler);
+
+        assert!(!controller.converge_once().await);
+        assert_eq!(host.accepted_document().await.unwrap(), previous);
+        let refusal = host.state.snapshot().await.desired_refusal.unwrap();
+        assert!(refusal.as_str().contains("cannot enforce activation groups"));
+
+        host.remember_accepted_document(&accepted_document(grouped))
+            .await
+            .unwrap();
+        assert!(!controller.converge_accepted().await);
+        assert!(host.cache.lock().await.latest().is_none());
     }
 
     #[tokio::test]
