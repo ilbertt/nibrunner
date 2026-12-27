@@ -909,6 +909,10 @@ mod tests {
             let host = host_over(volumes).await;
             let controller = converged(&host).await;
 
+            let validated_at = Some(crate::clock::now_timestamp());
+            host.state
+                .update_record(&app_id(), |record| record.validated_at = validated_at.clone())
+                .await;
             usable.store(false, Ordering::SeqCst);
             assert!(
                 !controller.converge_once().await,
@@ -924,6 +928,7 @@ mod tests {
                 "the guest on the dead disk is taken down and booted afresh onto the re-attached one"
             );
             let record = host.state.record(&app_id()).await.unwrap();
+            assert_eq!(record.validated_at, validated_at);
             assert_eq!(record.state, protocol::InstanceState::Starting);
             assert!(page(&host)
                 .await

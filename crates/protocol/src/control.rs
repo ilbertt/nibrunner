@@ -500,6 +500,10 @@ pub struct ReportedInstance {
     /// deployment this host was not there to see arrive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converged_at: Option<Timestamp>,
+    /// When this host first observed the deployment pass its configured readiness check.
+    /// Retained across later state changes for that deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

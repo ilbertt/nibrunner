@@ -126,7 +126,7 @@ async fn apply_stops(host: &Host, plan: &ReconcilePlan) -> BTreeSet<protocol::Ap
             }
             InstancePlan::Recover { desired } => {
                 let _ = host.vms.discard(&desired.app_id).await;
-                host.state.drop_record(&desired.app_id).await;
+                instances::reset_for_volume_recovery(host, desired).await;
             }
             // The one plan an app the document no longer names reaches, so the only one its
             // output goes with: a replacement or a recovery is the same app, and keeps what it
@@ -1685,9 +1685,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_recovery_takes_the_guest_with_the_dead_disk_down_and_forgets_its_record() {
+    async fn a_recovery_discards_the_guest_with_the_dead_disk_and_keeps_deployment_validation() {
         let host = test_host().await;
-        host.state.put_record(instance_record(|_| {})).await;
+        let validated_at = Some(crate::clock::now_timestamp());
+        host.state
+            .put_record(instance_record(|record| {
+                record.validated_at = validated_at.clone();
+                record.started_at = validated_at.clone();
+                record.health.ever_healthy = true;
+                record.kvm_entry_retries = 1;
+            }))
+            .await;
         let plan = ReconcilePlan {
             instances: vec![InstancePlan::Recover {
                 desired: desired_instance(|_| {}),
@@ -1697,9 +1705,13 @@ mod tests {
 
         apply_stops(&host, &plan).await;
 
-        // The record is dropped so the start below is a cold boot, not a wake onto a dead snapshot.
         assert_eq!(host.vms.calls(), vec![VmCall::Stop, VmCall::Discard]);
-        assert!(host.state.record(&app_id()).await.is_none());
+        let pending = host.state.record(&app_id()).await.unwrap();
+        assert_eq!(pending.state, InstanceState::Pending);
+        assert_eq!(pending.started_at, None);
+        assert!(!pending.health.ever_healthy);
+        assert_eq!(pending.kvm_entry_retries, 0);
+        assert_eq!(pending.validated_at, validated_at);
     }
 
     #[tokio::test]

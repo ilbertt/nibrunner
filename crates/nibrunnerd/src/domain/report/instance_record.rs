@@ -67,6 +67,8 @@ pub struct InstanceRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converged_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<StateMessage>,
@@ -131,6 +133,7 @@ impl InstanceRecord {
             stop_requested: false,
             started_at: None,
             converged_at: None,
+            validated_at: None,
             last_exit_code: None,
             message: None,
         }
@@ -140,6 +143,7 @@ impl InstanceRecord {
         if self.deployment_id != fields.deployment_id {
             self.last_start_failure = None;
             self.kvm_entry_retries = 0;
+            self.validated_at = None;
         }
         self.deployment_id = fields.deployment_id;
         self.volume_id = fields.volume_id;
@@ -220,7 +224,9 @@ mod tests {
 
     #[test]
     fn a_record_round_trips_through_the_notes_this_daemon_writes() {
-        let record = instance_record(|_| {});
+        let record = instance_record(|record| {
+            record.validated_at = Some(Timestamp::from_epoch_ms(REDEPLOYED_AT_MS));
+        });
         let written = serde_json::to_value(vec![record.clone()]).unwrap();
         assert_eq!(read_instance_records(Some(written)), vec![record]);
     }
@@ -265,6 +271,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].start_attempts, NO_START_ATTEMPTS);
         assert_eq!(records[0].restart_policy, DEFAULT_RESTART_POLICY);
+        assert_eq!(records[0].validated_at, None);
     }
 
     #[test]
@@ -280,17 +287,21 @@ mod tests {
         assert_eq!(record.last_restart, None);
         assert!(!record.stop_requested);
         assert_eq!(record.started_at, None);
+        assert_eq!(record.validated_at, None);
         assert_eq!(record.last_exit_code, None);
         assert_eq!(record.message, None);
     }
 
     #[test]
     fn a_new_deployment_is_taken_on_by_the_record_that_was_already_there() {
-        let mut record = instance_record(|_| {});
+        let mut record = instance_record(|record| {
+            record.validated_at = Some(Timestamp::from_epoch_ms(REDEPLOYED_AT_MS));
+        });
         record.adopt(redeployed());
 
         let wanted = redeployed();
         assert_eq!(record.deployment_id, wanted.deployment_id);
+        assert_eq!(record.validated_at, None);
         assert_eq!(record.volume_id, wanted.volume_id);
         assert_eq!(record.hostnames, wanted.hostnames);
         assert_eq!(record.host_port, wanted.host_port);

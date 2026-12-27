@@ -582,6 +582,7 @@ fn a_report_keeps_unknown_compute_null_and_omits_unknown_optional_details() {
         last_restart: None,
         started_at: None,
         converged_at: None,
+        validated_at: None,
         last_exit_code: Some(0),
         message: None,
     };
@@ -590,6 +591,7 @@ fn a_report_keeps_unknown_compute_null_and_omits_unknown_optional_details() {
     assert_eq!(written["lastExitCode"], 0);
     assert!(written.get("startedAt").is_none());
     assert!(written.get("convergedAt").is_none());
+    assert!(written.get("validatedAt").is_none());
     assert!(written.get("message").is_none());
     assert!(written.get("lastRestart").is_none());
     assert_eq!(written["hostPort"], 21000);
@@ -606,6 +608,7 @@ fn a_report_written_before_a_tenant_had_ever_restarted_still_reads_back() {
     });
     let read: ReportedInstance = serde_json::from_value(older).unwrap();
     assert_eq!(read.last_restart, None);
+    assert_eq!(read.validated_at, None);
     assert_eq!(read.restart_count, 0);
 }
 
@@ -1013,6 +1016,7 @@ mod schema {
                 }),
                 started_at: Some(now.clone()),
                 converged_at: Some(now.clone()),
+                validated_at: Some(now.clone()),
                 last_exit_code: Some(0),
                 message: Some(StateMessage::new("healthy")),
             }],
