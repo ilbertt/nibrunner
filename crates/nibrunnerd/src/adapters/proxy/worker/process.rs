@@ -9,15 +9,31 @@ use std::time::Duration;
 
 use protocol::AppId;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell, RwLock, RwLockReadGuard};
 
+use super::client::SuspensionLease;
 use super::HttpWorkerClient;
 use crate::adapters::worker_process::install_program;
 use crate::config::HostConfig;
 use crate::domain::metrics::proxy::ProxySnapshot;
 use crate::domain::report::routes::RouteTarget;
 
+pub(crate) struct WorkerSuspension<'a> {
+    leases: Vec<SuspensionLease>,
+    _handoff: RwLockReadGuard<'a, ()>,
+}
+
+impl WorkerSuspension<'_> {
+    pub(crate) fn last_completed_request_ms(&self) -> Option<i64> {
+        self.leases
+            .iter()
+            .filter_map(SuspensionLease::last_completed_request_ms)
+            .max()
+    }
+}
+
 pub struct DetachedHttpProxy {
+    handoff: RwLock<()>,
     config: HostConfig,
     executable: PathBuf,
     program: OnceCell<PathBuf>,
@@ -39,6 +55,7 @@ async fn allow_worker_exit(path: &Path, outcome: io::Result<()>) -> io::Result<(
 impl DetachedHttpProxy {
     pub fn new(config: &HostConfig, executable: PathBuf) -> Self {
         Self {
+            handoff: RwLock::new(()),
             config: config.clone(),
             executable,
             program: OnceCell::new(),
@@ -176,6 +193,8 @@ impl DetachedHttpProxy {
             self.metrics().await?;
         }
         if current.is_none() {
+            // A new listener must not start forwarding behind an existing suspension lease.
+            let _handoff = self.handoff.write().await;
             let listener = self.listener(&workers).await?;
             let path = self
                 .config
@@ -215,6 +234,24 @@ impl DetachedHttpProxy {
             }
         }
         Ok(())
+    }
+
+    pub(crate) async fn prepare_suspension(&self, app: &AppId) -> io::Result<Option<WorkerSuspension<'_>>> {
+        let handoff = self.handoff.read().await;
+        let mut leases = Vec::new();
+        for (_, worker) in self.workers().await? {
+            let Some(lease) = worker.prepare_suspension(app).await? else {
+                return Ok(None);
+            };
+            leases.push(lease);
+        }
+        if leases.is_empty() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(Some(WorkerSuspension {
+            leases,
+            _handoff: handoff,
+        }))
     }
 
     pub async fn metrics(&self) -> io::Result<Vec<ProxySnapshot>> {

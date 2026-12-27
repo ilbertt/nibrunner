@@ -114,6 +114,10 @@ impl AppActivator {
     }
 
     async fn answer(&self, app_id: AppId, request: Request<Incoming>) -> (Response<ProxyBody>, Answer) {
+        let activity = {
+            let _transition = self.state.transition(&app_id).await;
+            self.state.guest_activity(&app_id)
+        };
         let Some(record) = self.state.record(&app_id).await else {
             return (app_is_down(), Answer::Down);
         };
@@ -178,13 +182,15 @@ impl AppActivator {
         }
         let served = std::time::Instant::now();
         let upstream = self.upstreams.to(&app_id).await;
+        let open = self.metrics.proxy.open(&app_id);
+        drop(activity);
         let response = forward(
             &upstream,
             request,
             woken_guest_ipv4.as_str(),
             woken.http_port.get(),
             false,
-            self.metrics.proxy.open(&app_id),
+            open,
         )
         .await;
         self.metrics.sleep_wake.first_response(served.elapsed());

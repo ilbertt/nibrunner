@@ -212,3 +212,39 @@ async fn a_suspension_refuses_open_streams_and_queued_requests_use_current_route
     .await
     .expect("suspension refused active streams and released queued requests onto fresh routes");
 }
+
+#[tokio::test]
+async fn the_host_reserves_the_app_in_every_attached_worker_or_releases_them_all() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        crate::install_crypto_provider();
+        let directory = tempfile::tempdir().unwrap();
+        let config = http_worker::configuration(directory.path(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let proxy = process::DetachedHttpProxy::new(&config, "/unused".into());
+        let (first, old) = worker(directory.path(), "worker-a").await;
+        let (second, new) = worker(directory.path(), "worker-b").await;
+        for worker in [&first, &second] {
+            worker
+                .attach(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+                .await
+                .unwrap();
+        }
+        let busy = second.prepare_suspension(&app_id()).await.unwrap().unwrap();
+        assert!(proxy.prepare_suspension(&app_id()).await.unwrap().is_none());
+        drop(busy);
+        let held = loop {
+            if let Some(held) = proxy.prepare_suspension(&app_id()).await.unwrap() {
+                break held;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(first.prepare_suspension(&app_id()).await.unwrap().is_none());
+        assert!(second.prepare_suspension(&app_id()).await.unwrap().is_none());
+        drop(held);
+        first.drain().await.unwrap();
+        second.drain().await.unwrap();
+        old.await.unwrap().unwrap();
+        new.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}

@@ -165,6 +165,7 @@ impl Worker {
                     wire::write(stream.get_mut(), &Reply::SuspensionBusy).await?;
                     return Ok(None);
                 };
+                self.router.close_connections_to(&app_id).await;
                 let reply = Reply::SuspensionPrepared {
                     last_completed_request_ms: lease.last_completed_request_ms(),
                 };
