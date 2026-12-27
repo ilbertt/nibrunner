@@ -309,7 +309,7 @@ impl VmManager {
     }
 
     async fn prepare_jail(&self, app_id: &AppId) -> Result<super::jailer::Jail, VmError> {
-        if self.processes.status(app_id).active {
+        if self.processes.checked_status(app_id)?.active {
             return Err(VmError::Host(
                 "a running microVM cannot have its jail rebuilt".into(),
             ));
@@ -876,7 +876,13 @@ impl Vmm for VmManager {
     async fn statuses(&self, app_ids: &[AppId]) -> std::collections::BTreeMap<AppId, VmStatus> {
         app_ids
             .iter()
-            .map(|app_id| (app_id.clone(), self.processes.status(app_id)))
+            .filter_map(|app_id| match self.processes.checked_status(app_id) {
+                Ok(status) => Some((app_id.clone(), status)),
+                Err(error) => {
+                    tracing::warn!(%app_id, %error, "microVM status is unknown");
+                    None
+                }
+            })
             .collect()
     }
 
@@ -1826,6 +1832,22 @@ mod tests {
         assert!(fixture.manager.processes.read_record(&app_id()).is_none());
         assert!(fixture.manager.logs.attached().await.is_empty());
         assert!(fixture.manager.cron_registration.attached().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_launch_record_prevents_rebuilding_the_jail() {
+        let fixture = fixture();
+        let path = fixture.manager.processes.record_path(&app_id());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{").unwrap();
+
+        let other = protocol::AppId::parse("other").unwrap();
+        let statuses = fixture.manager.statuses(&[app_id(), other.clone()]).await;
+        assert!(!statuses.contains_key(&app_id()));
+        assert_eq!(statuses.get(&other), Some(&VmStatus::default()));
+        let error = fixture.manager.prepare_jail(&app_id()).await.err().unwrap();
+        assert!(error.message().contains("cannot identify the microVM"), "{error}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{");
     }
 
     #[tokio::test]

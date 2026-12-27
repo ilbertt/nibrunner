@@ -200,13 +200,17 @@ impl VmProcesses {
     }
 
     pub fn status(&self, app_id: &AppId) -> VmStatus {
-        let Some(record) = self.read_record(app_id) else {
-            return VmStatus::default();
+        self.checked_status(app_id).unwrap_or_default()
+    }
+
+    pub(super) fn checked_status(&self, app_id: &AppId) -> Result<VmStatus, VmError> {
+        let Some(record) = self.checked_record(app_id)? else {
+            return Ok(VmStatus::default());
         };
         let started_this_boot = record.host_boot_id == self.boot_id;
         let exit = record.exit();
         let active = started_this_boot && exit.is_none() && is_alive(record.pid);
-        VmStatus {
+        Ok(VmStatus {
             loaded: true,
             active,
             failed: !active && !record.stop_requested && exit.is_some_and(|exit| exit != VmExit::Code(0)),
@@ -216,7 +220,7 @@ impl VmProcesses {
                 && !record.stop_requested
                 && self.kvm_entry_failure(&record),
             exit,
-        }
+        })
     }
 
     pub(crate) async fn spawn(
@@ -383,18 +387,25 @@ impl VmProcesses {
         Ok(record)
     }
 
-    pub async fn stop(&self, app_id: &AppId) -> Result<(), VmError> {
+    fn checked_record(&self, app_id: &AppId) -> Result<Option<VmRecord>, VmError> {
         let path = self.record_path(app_id);
         let Some(bytes) = read_bytes(&path).map_err(|error| VmError::Host(error.message()))? else {
-            return Ok(());
+            return Ok(None);
         };
-        let mut record: VmRecord = serde_json::from_slice(&bytes)
+        let record: VmRecord = serde_json::from_slice(&bytes)
             .map_err(|error| VmError::Host(format!("cannot identify the microVM for {app_id}: {error}")))?;
         if record.app_id != *app_id {
             return Err(VmError::Host(format!(
                 "the process record for {app_id} names a different app"
             )));
         }
+        Ok(Some(record))
+    }
+
+    pub async fn stop(&self, app_id: &AppId) -> Result<(), VmError> {
+        let Some(mut record) = self.checked_record(app_id)? else {
+            return Ok(());
+        };
         if record.host_boot_id != self.boot_id || record.exit().is_some() {
             return Ok(());
         }
@@ -493,6 +504,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let processes = processes(directory.path());
         assert_eq!(processes.status(&app_id()), VmStatus::default());
+        assert!(!processes.checked_status(&app_id()).unwrap().active);
         assert!(processes.adopted_app_ids().is_empty());
     }
 
@@ -518,6 +530,7 @@ mod tests {
         assert!(status.loaded);
         assert!(!status.active);
         assert!(!status.started_this_boot);
+        assert!(!processes.checked_status(&app_id()).unwrap().active);
         assert!(!status.failed);
     }
 
@@ -541,6 +554,7 @@ mod tests {
             .unwrap();
         let status = processes.status(&app_id());
         assert!(status.active);
+        assert!(processes.checked_status(&app_id()).unwrap().active);
         assert!(status.started_this_boot);
         assert_eq!(processes.adopted_app_ids(), vec![app_id()]);
     }
@@ -935,6 +949,7 @@ mod tests {
         let processes = processes(directory.path());
         for corrupt in ["", "{"] {
             std::fs::write(processes.record_path(&app_id()), corrupt).unwrap();
+            assert!(processes.checked_status(&app_id()).is_err());
             assert!(processes.stop(&app_id()).await.is_err());
         }
     }
