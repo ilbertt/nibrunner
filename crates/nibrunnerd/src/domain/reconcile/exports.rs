@@ -107,6 +107,33 @@ async fn write_inner(
         .validate(desired.format, &desired.object_key)
         .map_err(|error| error.message())?;
     let crontab = registered_crontab(host, &desired.app_id).await?;
+    cut_checkpoint(host, desired, checkpoint_id).await?;
+    tracing::info!(
+        app_id = %desired.app_id,
+        %checkpoint_id,
+        "export checkpoint cut while the tenant was frozen"
+    );
+
+    let read = read_into_staging(host, desired, checkpoint_id, staging_dir).await;
+    if let Err(error) = host.volumes.delete_checkpoint(checkpoint_id).await {
+        tracing::error!(
+            %checkpoint_id,
+            error = %error.message(),
+            "export checkpoint not deleted; storage reclamation stays paused"
+        );
+    }
+    read?;
+
+    publish_export(host, desired, crontab.as_ref(), staging_dir).await
+}
+
+async fn cut_checkpoint(
+    host: &Host,
+    desired: &DesiredExport,
+    checkpoint_id: &CheckpointId,
+) -> Result<(), String> {
+    let _transition = host.state.transition(&desired.app_id).await;
+    let _activity = host.state.guest_activity(&desired.app_id);
     let vsock_path = crate::domain::filesystem::reader::guest_vsock_path(host, &desired.app_id);
     let lease = frozen(&desired.app_id, &vsock_path)
         .await
@@ -129,24 +156,7 @@ async fn write_inner(
         let _ = host.volumes.delete_checkpoint(checkpoint_id).await;
         return Err(error.message());
     }
-    drop(lease);
-    tracing::info!(
-        app_id = %desired.app_id,
-        %checkpoint_id,
-        "export checkpoint cut while the tenant was frozen"
-    );
-
-    let read = read_into_staging(host, desired, checkpoint_id, staging_dir).await;
-    if let Err(error) = host.volumes.delete_checkpoint(checkpoint_id).await {
-        tracing::error!(
-            %checkpoint_id,
-            error = %error.message(),
-            "export checkpoint not deleted; storage reclamation stays paused"
-        );
-    }
-    read?;
-
-    publish_export(host, desired, crontab.as_ref(), staging_dir).await
+    Ok(())
 }
 
 async fn publish_export(
@@ -811,6 +821,81 @@ mod tests {
             host.state.snapshot().await.export_reports[0].state,
             ExportState::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_export_releases_its_transition_and_activity_while_waiting_for_the_freeze() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let (host, _directory, listener) = guest_connections::host().await;
+        let export = wanted(DesiredPresence::Present);
+        let id = &export.app_id;
+        let checkpoint = export_checkpoint_id(&export.export_id).unwrap();
+        let transition = host.state.transition(id).await;
+        let mut cutting = Box::pin(cut_checkpoint(host.arc(), &export, &checkpoint));
+        assert!(futures::poll!(cutting.as_mut()).is_pending());
+        assert!(!host.state.has_guest_activity(id));
+        drop(transition);
+
+        let mut guest = tokio::select! {
+            result = &mut cutting => panic!("the cut finished before the guest froze: {result:?}"),
+            guest = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut wire = BufReader::new(stream);
+                let mut connect = String::new();
+                wire.read_line(&mut connect).await.unwrap();
+                assert_eq!(
+                    connect,
+                    guest_contract::vsock::connect_request(guest_contract::vsock::GUEST_CONTROL_VSOCK_PORT)
+                );
+                wire.write_all(b"OK 1234\n").await.unwrap();
+                let mut freeze = String::new();
+                wire.read_line(&mut freeze).await.unwrap();
+                assert_eq!(freeze, "FREEZE\n");
+                wire
+            } => guest,
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                panic!("the export did not reach the guest");
+            }
+        };
+
+        assert!(host.state.has_guest_activity(id));
+        let mut transition = Box::pin(host.state.transition(id));
+        assert!(futures::poll!(transition.as_mut()).is_pending());
+        drop(cutting);
+        assert!(!host.state.has_guest_activity(id));
+        assert!(futures::poll!(transition.as_mut()).is_ready());
+        assert_eq!(guest.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_export_holds_activity_at_the_cut_and_releases_it_before_reading_the_checkpoint() {
+        let mut host = test_host().await;
+        let state = host.state.clone();
+        let mut volumes = crate::adapters::volumes::MockVolumeBackend::new();
+        volumes.expect_flush().times(1).returning(|_| Ok(()));
+        volumes.expect_create_checkpoint().times(1).returning({
+            let state = state.clone();
+            move |_, _| {
+                assert!(state.has_guest_activity(&app_id()));
+                Ok(())
+            }
+        });
+        volumes.expect_open_checkpoint().times(1).returning(move |_, _| {
+            assert!(!state.has_guest_activity(&app_id()));
+            Err(crate::adapters::volumes::VolumeError::NoCheckpoints {
+                what: "a volume kept as a file on this host's own disk",
+            })
+        });
+        volumes.expect_delete_checkpoint().times(1).returning(|_| Ok(()));
+        std::sync::Arc::get_mut(&mut host.host).unwrap().volumes = std::sync::Arc::new(volumes);
+
+        let export = wanted(DesiredPresence::Present);
+        let checkpoint = export_checkpoint_id(&export.export_id).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        assert!(write_inner(host.arc(), &export, &checkpoint, staging.path())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
