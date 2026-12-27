@@ -1,0 +1,200 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::adapters::vm::VmStatus;
+use crate::host::Host;
+use crate::state::GuestActivity;
+use protocol::{AppId, DesiredInstance, DesiredInstanceState};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum Denial {
+    #[error("the activation group has no free place")]
+    Full,
+    #[error("the requested deployment or its activation group changed")]
+    Changed,
+    #[error("the host could not verify activation group occupancy")]
+    Unknown,
+}
+
+struct Check {
+    limit: u32,
+    members: Vec<AppId>,
+    pinned: BTreeSet<AppId>,
+}
+
+impl Check {
+    fn room(&self, claimed: &BTreeSet<&AppId>, statuses: &BTreeMap<AppId, VmStatus>) -> Result<(), Denial> {
+        let mut free = self.limit;
+        for member in &self.members {
+            let status = statuses.get(member).ok_or(Denial::Unknown)?;
+            if status.active || self.pinned.contains(member) || claimed.contains(member) {
+                free = free.checked_sub(1).ok_or(Denial::Full)?;
+            }
+        }
+        if free == 0 {
+            Err(Denial::Full)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub(crate) async fn reserve(host: &Host, wanted: &DesiredInstance) -> Result<GuestActivity, Denial> {
+    let app = &wanted.app_id;
+    let (check, gate, changed) = {
+        let mut cache = host.cache.lock().await;
+        let document = cache.latest();
+        if wanted.activation_group.is_none() && document.is_none_or(|d| d.activation_groups.is_empty()) {
+            return Ok(host.state.guest_start(app));
+        }
+        let desired = document.ok_or(Denial::Changed)?;
+        let current = desired
+            .instances
+            .iter()
+            .find(|i| i.app_id == *app)
+            .ok_or(Denial::Changed)?;
+        if current.deployment_id != wanted.deployment_id
+            || current.desired_state != wanted.desired_state
+            || current.activation_group != wanted.activation_group
+        {
+            return Err(Denial::Changed);
+        }
+        let Some(id) = &current.activation_group else {
+            return Ok(host.state.guest_start(app));
+        };
+        let group = desired
+            .activation_groups
+            .iter()
+            .find(|group| group.id == *id)
+            .ok_or(Denial::Changed)?;
+        let mut check = Check {
+            limit: group.max_active.get(),
+            members: Vec::new(),
+            pinned: BTreeSet::new(),
+        };
+        for peer in &desired.instances {
+            if peer.app_id == *app || peer.activation_group != wanted.activation_group {
+                continue;
+            }
+            check.members.push(peer.app_id.clone());
+            if wanted.desired_state != DesiredInstanceState::Running
+                && peer.desired_state == DesiredInstanceState::Running
+            {
+                check.pinned.insert(peer.app_id.clone());
+            }
+        }
+        let id = id.clone();
+        (check, cache.activation_gate(&id), cache.watch())
+    };
+
+    // An in-flight launch can become a live VMM during the status read. Sample claims first
+    // and count their union with live processes while competing checks in this group wait.
+    let _checking = gate.lock().await;
+    let claimed: BTreeSet<_> = check
+        .members
+        .iter()
+        .filter(|app| host.state.has_guest_start(app))
+        .collect();
+    let statuses = host.vms.statuses(&check.members).await;
+    let _cache = host.cache.lock().await;
+    if changed.has_changed().unwrap_or(true) {
+        return Err(Denial::Changed);
+    }
+    check.room(&claimed, &statuses)?;
+    Ok(host.state.guest_start(app))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+    use protocol::ActivationGroupId;
+
+    fn member(name: &str) -> DesiredInstance {
+        desired_instance(|instance| {
+            instance.app_id = AppId::parse(name).unwrap();
+            instance.activation_group = Some(ActivationGroupId::parse("one").unwrap());
+            instance.desired_state = DesiredInstanceState::OnRequest;
+        })
+    }
+
+    async fn configure(host: &Host, limit: u32, members: &[&DesiredInstance]) {
+        host.cache.lock().await.accept(desired_state(|d| {
+            d.activation_groups.push(
+                serde_json::from_value(serde_json::json!({
+                    "id":"one","maxActive":limit,"eviction":{"kind":"none"}
+                }))
+                .unwrap(),
+            );
+            d.instances = members.iter().map(|member| (*member).clone()).collect();
+        }));
+    }
+
+    #[tokio::test]
+    async fn simultaneous_starts_cannot_both_claim_the_last_place() {
+        let host = test_host().await;
+        let (a, b) = (member("a"), member("b"));
+        configure(&host, 1, &[&a, &b]).await;
+        let (first, second) = tokio::join!(reserve(&host, &a), reserve(&host, &b));
+        assert_ne!(first.is_ok(), second.is_ok());
+        assert_eq!(first.err().or(second.err()), Some(Denial::Full));
+        assert!(reserve(&host, &b).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_running_member_has_room_even_while_it_is_between_boots() {
+        let host = test_host().await;
+        let (mut pinned, b) = (member("pinned"), member("b"));
+        pinned.desired_state = DesiredInstanceState::Running;
+        configure(&host, 1, &[&b, &pinned]).await;
+        assert_eq!(reserve(&host, &b).await.err(), Some(Denial::Full));
+        assert!(reserve(&host, &pinned).await.is_ok());
+        configure(&host, 2, &[&b, &pinned]).await;
+        let _boot = host.state.guest_start(&pinned.app_id);
+        host.vms.set_status(VmStatus {
+            active: true,
+            ..Default::default()
+        });
+        assert!(reserve(&host, &b).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_group_edit_invalidates_a_waiting_check_and_counts_prior_launches() {
+        let host = test_host().await;
+        let (a, b) = (member("a"), member("b"));
+        let _prior = host.state.guest_start(&a.app_id);
+        configure(&host, 2, &[&a, &b]).await;
+        let gate = host
+            .cache
+            .lock()
+            .await
+            .activation_gate(b.activation_group.as_ref().unwrap());
+        let held = gate.lock().await;
+        let mut waiting = Box::pin(reserve(&host, &b));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        configure(&host, 1, &[&a, &b]).await;
+        drop(held);
+        assert_eq!(waiting.await.err(), Some(Denial::Changed));
+        assert_eq!(reserve(&host, &b).await.err(), Some(Denial::Full));
+    }
+
+    #[test]
+    fn a_live_process_holds_a_place_regardless_of_reported_health_and_missing_status_is_unknown() {
+        let check = Check {
+            limit: 1,
+            members: vec![app_id()],
+            pinned: BTreeSet::new(),
+        };
+        assert_eq!(
+            check.room(&BTreeSet::new(), &BTreeMap::new()),
+            Err(Denial::Unknown)
+        );
+        let statuses = BTreeMap::from([(
+            app_id(),
+            VmStatus {
+                active: true,
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(check.room(&BTreeSet::new(), &statuses), Err(Denial::Full));
+    }
+}

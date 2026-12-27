@@ -1,3 +1,5 @@
+pub(crate) mod groups;
+
 use protocol::{ActivationPolicy, InstanceState, SleepPolicy};
 
 use crate::domain::report::InstanceRecord;
