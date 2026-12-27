@@ -283,6 +283,7 @@ impl RunningHost {
                 desired_state: DesiredInstanceState::Running,
                 idle_timeout_ms: None,
                 activation: None,
+                activation_group: None,
                 access: AccessPolicy::Public,
                 layers: vec![DesiredLayer::Executable {
                     object: StoredObject {

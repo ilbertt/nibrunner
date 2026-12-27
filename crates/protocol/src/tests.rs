@@ -247,6 +247,146 @@ fn desired_json() -> serde_json::Value {
     })
 }
 
+fn grouped_desired_json() -> serde_json::Value {
+    let mut document = desired_json();
+    document["activationGroups"] = serde_json::json!([
+        { "id": "test-group", "maxActive": 1, "eviction": { "kind": "lru" } }
+    ]);
+    document["instances"][0]["activationGroup"] = "test-group".into();
+    document["instances"][0]["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ports");
+    document["instances"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("idleTimeoutMs");
+    document
+}
+
+#[test]
+fn an_ungrouped_document_preserves_its_wire_shape() {
+    let document = desired_json();
+    let mut legacy = document.clone();
+    legacy["activationGroups"] = serde_json::json!([]);
+    for input in [document, legacy] {
+        let parsed: HostDesiredState = serde_json::from_value(input).unwrap();
+        let rendered = serde_json::to_value(parsed).unwrap();
+        assert!(rendered.get("activationGroups").is_none());
+        assert!(rendered["instances"][0].get("activationGroup").is_none());
+        assert_eq!(rendered["instances"][0]["config"]["ports"][0]["name"], "ssh");
+    }
+}
+
+#[test]
+fn activation_groups_round_trip_with_independent_optional_constraints() {
+    let validator = jsonschema::validator_for(&crate::schema::desired_state().to_value()).unwrap();
+    let mut document = grouped_desired_json();
+    let parsed: HostDesiredState = serde_json::from_value(document.clone()).unwrap();
+    assert_eq!(
+        parsed.activation_groups[0].constraints,
+        ActivationGroupConstraints::default()
+    );
+    assert_eq!(
+        serde_json::to_value(parsed).unwrap()["activationGroups"],
+        document["activationGroups"]
+    );
+
+    for (kind, eviction) in [
+        ("lru", ActivationGroupEviction::Lru {}),
+        ("fifo", ActivationGroupEviction::Fifo {}),
+        ("none", ActivationGroupEviction::None {}),
+    ] {
+        document["activationGroups"][0]["eviction"]["kind"] = kind.into();
+        document["activationGroups"][0]["constraints"] = serde_json::json!({ "minResidencyMs": 42 });
+        let parsed: HostDesiredState = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(
+            parsed.activation_groups[0],
+            ActivationGroup {
+                id: ActivationGroupId::parse("test-group").unwrap(),
+                max_active: std::num::NonZeroU32::new(1).unwrap(),
+                eviction,
+                constraints: ActivationGroupConstraints {
+                    min_idle_ms: 0,
+                    min_residency_ms: 42
+                },
+            },
+        );
+        assert_eq!(
+            parsed.instances[0].activation_group.as_ref(),
+            Some(&parsed.activation_groups[0].id)
+        );
+        assert!(validator.is_valid(&document));
+        let rendered = serde_json::to_value(&parsed).unwrap();
+        assert!(validator.is_valid(&rendered));
+        assert_eq!(
+            serde_json::from_value::<HostDesiredState>(rendered).unwrap(),
+            parsed
+        );
+    }
+}
+
+#[test]
+fn activation_group_wire_values_are_typed_and_refuse_unknown_fields() {
+    let validator = jsonschema::validator_for(&crate::schema::desired_state().to_value()).unwrap();
+    for (field, invalid) in [
+        ("id", serde_json::json!("space prohibited")),
+        ("maxActive", serde_json::json!(0)),
+        ("maxActive", serde_json::json!(-1)),
+        ("maxActive", serde_json::json!(1.5)),
+        ("maxActive", serde_json::json!(u64::from(u32::MAX) + 1)),
+        ("eviction", serde_json::json!({ "kind": "random" })),
+        ("eviction", serde_json::json!({ "kind": "lru", "minIdleMs": 2 })),
+        ("eviction", serde_json::json!({ "kind": "fifo", "typo": 2 })),
+        ("eviction", serde_json::json!({ "kind": "none", "typo": 2 })),
+        ("constraints", serde_json::json!({ "minIdle": 2 })),
+        ("constraints", serde_json::json!({ "minIdleMs": -1 })),
+        ("constraints", serde_json::json!({ "minResidencyMs": null })),
+        ("constraints", serde_json::json!(null)),
+        ("maxActve", serde_json::json!(2)),
+    ] {
+        let mut document = grouped_desired_json();
+        document["activationGroups"][0][field] = invalid;
+        assert!(
+            serde_json::from_value::<HostDesiredState>(document.clone()).is_err(),
+            "{document}"
+        );
+        assert!(!validator.is_valid(&document), "{document}");
+    }
+}
+
+#[test]
+fn grouped_on_request_apps_use_traffic_idle_without_raw_ports() {
+    let validator = jsonschema::validator_for(&crate::schema::desired_state().to_value()).unwrap();
+    let mut document = grouped_desired_json();
+    let parsed: HostDesiredState = serde_json::from_value(document.clone()).unwrap();
+    assert!(matches!(
+        parsed.instances[0].activation().sleep_when,
+        SleepPolicy::TrafficIdle { .. }
+    ));
+    assert!(validator.is_valid(&document));
+
+    document["instances"][0]["activation"] = serde_json::json!({
+        "sleepWhen": { "kind": "traffic-idle", "timeoutMs": 300000 }
+    });
+    assert!(serde_json::from_value::<HostDesiredState>(document.clone()).is_ok());
+    assert!(validator.is_valid(&document));
+
+    let mut raw_ports = document.clone();
+    raw_ports["instances"][0]["config"]["ports"] = instance_json()["config"]["ports"].clone();
+    let mut never_sleeps = document.clone();
+    never_sleeps["instances"][0]["activation"]["sleepWhen"] = serde_json::json!({ "kind": "never" });
+    document["instances"][0]["activation"]["sleepWhen"] =
+        serde_json::json!({ "kind": "max-lifetime", "ttlMs": 3600000 });
+    for invalid in [raw_ports, never_sleeps, document] {
+        assert!(
+            serde_json::from_value::<HostDesiredState>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+        assert!(!validator.is_valid(&invalid), "{invalid}");
+    }
+}
+
 #[test]
 fn every_export_selects_a_required_output_format() {
     let validator = jsonschema::validator_for(&crate::schema::desired_state().to_value()).unwrap();

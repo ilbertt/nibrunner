@@ -164,6 +164,7 @@ pub fn desired_instance(edit: impl FnOnce(&mut DesiredInstance)) -> DesiredInsta
         desired_state: DesiredInstanceState::Running,
         idle_timeout_ms: None,
         activation: None,
+        activation_group: None,
         layers: vec![layer(|_| {})],
         config: app_config(|_| {}),
         hostnames: vec![],
@@ -294,6 +295,7 @@ pub fn desired_state(edit: impl FnOnce(&mut HostDesiredState)) -> HostDesiredSta
         instances: vec![],
         checkpoints: vec![],
         exports: vec![],
+        activation_groups: vec![],
     };
     edit(&mut value);
     value

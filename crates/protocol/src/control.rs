@@ -1,5 +1,6 @@
 #[cfg(feature = "schema")]
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 #[cfg(feature = "schema")]
 use schemars::{JsonSchema, Schema, SchemaGenerator};
@@ -253,6 +254,10 @@ pub struct DesiredInstance {
     /// than `never` is refused on anything but an `on-request` instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<ActivationPolicy>,
+    /// An ID in this document's `activationGroups`. An `on-request` member must use traffic-idle
+    /// sleep, including the default, and cannot expose raw ports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_group: Option<ActivationGroupId>,
     /// The root filesystem, bottom layer first. At least one; at most `MAX_LAYERS`.
     pub layers: Vec<DesiredLayer>,
     pub config: AppConfig,
@@ -292,6 +297,8 @@ struct DesiredInstanceFields {
     idle_timeout_ms: Option<IdleTimeoutMs>,
     #[serde(default)]
     activation: Option<ActivationPolicy>,
+    #[serde(default)]
+    activation_group: Option<ActivationGroupId>,
     layers: Vec<DesiredLayer>,
     config: AppConfig,
     hostnames: Vec<AppHostname>,
@@ -316,6 +323,23 @@ impl TryFrom<DesiredInstanceFields> for DesiredInstance {
                 ));
             }
         }
+        if fields.activation_group.is_some() && fields.desired_state == DesiredInstanceState::OnRequest {
+            if fields
+                .activation
+                .is_some_and(|policy| !matches!(policy.sleep_when, SleepPolicy::TrafficIdle { .. }))
+            {
+                return Err(InvalidValue::new_public(&format!(
+                    "grouped on-request app {} requires a traffic-idle sleep policy",
+                    fields.app_id,
+                )));
+            }
+            if !fields.config.ports.is_empty() {
+                return Err(InvalidValue::new_public(&format!(
+                    "grouped on-request app {} cannot expose raw ports",
+                    fields.app_id,
+                )));
+            }
+        }
         if fields.layers.is_empty() {
             return Err(InvalidValue::new_public(
                 "an instance names at least one layer, because a microVM boots from something",
@@ -333,6 +357,7 @@ impl TryFrom<DesiredInstanceFields> for DesiredInstance {
             desired_state: fields.desired_state,
             idle_timeout_ms: fields.idle_timeout_ms,
             activation: fields.activation,
+            activation_group: fields.activation_group,
             layers: fields.layers,
             config: fields.config,
             hostnames: fields.hostnames,
@@ -363,6 +388,24 @@ fn desired_instance_rules(schema: &mut schemars::Schema) {
                 "activation": { "properties": { "sleepWhen": { "properties": { "kind": { "const": "never" } } } } }
             }
         }),
+    );
+    schema.insert(
+        "allOf".into(),
+        serde_json::json!([{
+            "if": {
+                "required": ["activationGroup"],
+                "properties": {
+                    "activationGroup": { "type": "string" },
+                    "desiredState": { "const": "on-request" }
+                }
+            },
+            "then": {
+                "properties": {
+                    "activation": { "properties": { "sleepWhen": { "properties": { "kind": { "const": "traffic-idle" } } } } },
+                    "config": { "properties": { "ports": { "maxItems": 0 } } }
+                }
+            }
+        }]),
     );
     if let Some(layers) = schema
         .get_mut("properties")
@@ -438,6 +481,52 @@ pub enum ExportFormat {
     Directory,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ActivationGroupEviction {
+    /// Selects the eligible member with the oldest completed use.
+    Lru {},
+    /// Selects the eligible member that became active first.
+    Fifo {},
+    /// Waits for members to free capacity through their regular lifecycle.
+    None {},
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActivationGroupConstraints {
+    /// Milliseconds since last completed use required for eviction.
+    #[serde(default)]
+    pub min_idle_ms: u64,
+    /// Milliseconds since becoming ready required for eviction.
+    #[serde(default)]
+    pub min_residency_ms: u64,
+}
+
+impl ActivationGroupConstraints {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActivationGroup {
+    /// An opaque ID unique within this host's desired state.
+    pub id: ActivationGroupId,
+    /// Maximum number of active members, including all desired-running members.
+    #[cfg_attr(feature = "schema", schemars(range(max = u32::MAX)))]
+    pub max_active: NonZeroU32,
+    /// How to select an eligible on-request member to free a place.
+    pub eviction: ActivationGroupEviction,
+    /// Minimum idle and ready durations for eviction. Both default to zero.
+    #[serde(default, skip_serializing_if = "ActivationGroupConstraints::is_default")]
+    pub constraints: ActivationGroupConstraints,
+}
+
 /// What one host should be running. The daemon watches this document at the path its
 /// `paths.desired_state_file` names and converges on every change to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -455,6 +544,10 @@ pub struct HostDesiredState {
     pub instances: Vec<DesiredInstance>,
     pub checkpoints: Vec<DesiredCheckpoint>,
     pub exports: Vec<DesiredExport>,
+    /// Host-local activation groups. The daemon currently refuses nonempty lists while enforcement
+    /// is under development.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activation_groups: Vec<ActivationGroup>,
 }
 
 /// A tenant restart as the host heard of it: what the guest said, and when it said it.

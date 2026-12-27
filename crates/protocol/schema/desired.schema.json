@@ -5,6 +5,13 @@
   "description": "What one host should be running. The daemon watches this document at the path its\n`paths.desired_state_file` names and converges on every change to it.",
   "type": "object",
   "properties": {
+    "activationGroups": {
+      "description": "Host-local activation groups. The daemon currently refuses nonempty lists while enforcement\nis under development.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ActivationGroup"
+      }
+    },
     "checkpoints": {
       "type": "array",
       "items": {
@@ -94,6 +101,107 @@
           ]
         }
       ]
+    },
+    "ActivationGroup": {
+      "type": "object",
+      "properties": {
+        "constraints": {
+          "description": "Minimum idle and ready durations for eviction. Both default to zero.",
+          "$ref": "#/$defs/ActivationGroupConstraints"
+        },
+        "eviction": {
+          "description": "How to select an eligible on-request member to free a place.",
+          "$ref": "#/$defs/ActivationGroupEviction"
+        },
+        "id": {
+          "description": "An opaque ID unique within this host's desired state.",
+          "$ref": "#/$defs/ActivationGroupId"
+        },
+        "maxActive": {
+          "description": "Maximum number of active members, including all desired-running members.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "maxActive",
+        "eviction"
+      ]
+    },
+    "ActivationGroupConstraints": {
+      "type": "object",
+      "properties": {
+        "minIdleMs": {
+          "description": "Milliseconds since last completed use required for eviction.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "minResidencyMs": {
+          "description": "Milliseconds since becoming ready required for eviction.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ActivationGroupEviction": {
+      "oneOf": [
+        {
+          "description": "Selects the eligible member with the oldest completed use.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "lru"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Selects the eligible member that became active first.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "fifo"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Waits for members to free capacity through their regular lifecycle.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "ActivationGroupId": {
+      "description": "an identifier",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"
     },
     "ActivationPolicy": {
       "type": "object",
@@ -280,6 +388,17 @@
             }
           ]
         },
+        "activationGroup": {
+          "description": "An ID in this document's `activationGroups`. An `on-request` member must use traffic-idle\nsleep, including the default, and cannot expose raw ports.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActivationGroupId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "appId": {
           "$ref": "#/$defs/AppId"
         },
@@ -325,6 +444,45 @@
           "$ref": "#/$defs/VolumeId"
         }
       },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "activationGroup": {
+                "type": "string"
+              },
+              "desiredState": {
+                "const": "on-request"
+              }
+            },
+            "required": [
+              "activationGroup"
+            ]
+          },
+          "then": {
+            "properties": {
+              "activation": {
+                "properties": {
+                  "sleepWhen": {
+                    "properties": {
+                      "kind": {
+                        "const": "traffic-idle"
+                      }
+                    }
+                  }
+                }
+              },
+              "config": {
+                "properties": {
+                  "ports": {
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
       "if": {
         "properties": {
           "desiredState": {
