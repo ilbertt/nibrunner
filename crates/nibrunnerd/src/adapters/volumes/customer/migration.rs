@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use super::profile::{failed, io_error, sync_dir, Placement};
 use super::runtime::CustomerVolumes;
 use crate::adapters::volumes::{VolumeBackend, VolumeError};
+use crate::domain::activation::groups;
 use crate::host::Host;
 
 pub(super) const JOURNAL: &str = "migration.json";
@@ -108,6 +109,12 @@ impl Migration {
         staged.persist(dir.join(JOURNAL)).map_err(|e| io_error(e.error))?;
         sync_dir(dir)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Progress {
+    WaitingForCapacity,
+    Complete,
 }
 
 impl CustomerVolumes {
@@ -301,13 +308,28 @@ impl CustomerVolumes {
         }
     }
 
+    async fn reserve_source(host: &Host, app: &AppId) -> Result<crate::state::GuestActivity, groups::Denial> {
+        let source = {
+            let cache = host.cache.lock().await;
+            let Some(instance) = cache
+                .latest()
+                .and_then(|d| d.instances.iter().find(|i| i.app_id == *app))
+            else {
+                // A volume can outlive the deployment whose disk must still be frozen.
+                return Ok(host.state.guest_start(app));
+            };
+            instance.clone()
+        };
+        groups::reserve(host, &source).await
+    }
+
     async fn stop_source(
-        &self,
+        shared: &dyn VolumeBackend,
         host: &Host,
         p: &Placement,
         dir: &Path,
         migration: &mut Migration,
-    ) -> Result<(), VolumeError> {
+    ) -> Result<Progress, VolumeError> {
         let _transition = host.state.transition(&p.app).await;
         host.cron_runs.stop(&p.app).await;
         host.cron_execution
@@ -325,6 +347,17 @@ impl CustomerVolumes {
         let running = active(&host.vms.statuses(std::slice::from_ref(&p.app)).await)?;
         let snapshot = crate::adapters::vm::snapshot::snapshot_paths(&host.config.snapshot_dir, &p.app);
         let sleeping = !running && snapshot.stamp_path.try_exists().map_err(io_error)?;
+        let _reservation = if sleeping {
+            match Self::reserve_source(host, &p.app).await {
+                Ok(claim) => Some(claim),
+                Err(error) => {
+                    tracing::debug!(app_id = %p.app, %error, "migration awaits source wake capacity");
+                    return Ok(Progress::WaitingForCapacity);
+                }
+            }
+        } else {
+            None
+        };
         if running || sleeping {
             migration.needs_guest_freeze = true;
             migration.save(dir)?;
@@ -343,7 +376,7 @@ impl CustomerVolumes {
                 .slot_of(&p.app)
                 .await
                 .ok_or_else(|| failed("sleeping source has no device slot"))?;
-            self.shared.attach(&p.volume, &p.app).await?;
+            shared.attach(&p.volume, &p.app).await?;
             host.vms
                 .wake(crate::ports::SuspendRequest {
                     app_id: p.app.clone(),
@@ -383,7 +416,7 @@ impl CustomerVolumes {
                 record.stop_requested = true;
             })
             .await;
-        Ok(())
+        Ok(Progress::Complete)
     }
 
     async fn copy_and_attach(
@@ -393,10 +426,13 @@ impl CustomerVolumes {
         dir: &Path,
         migration: &mut Migration,
         attempt: uuid::Uuid,
-    ) -> Result<(), VolumeError> {
+    ) -> Result<Progress, VolumeError> {
         let destination = self.active(p).await?;
         if !migration.checking_device {
-            self.stop_source(host, p, dir, migration).await?;
+            if Self::stop_source(&self.shared, host, p, dir, migration).await? == Progress::WaitingForCapacity
+            {
+                return Ok(Progress::WaitingForCapacity);
+            }
             self.shared.quiesce_source(&p.volume, &p.app).await?;
             let from = self.shared.filesystem().mount_path.clone();
             let to = destination.filesystem().mount_path.clone();
@@ -409,7 +445,8 @@ impl CustomerVolumes {
             migration.checking_device = true;
             migration.save(dir)?;
         }
-        destination.verify_migrated_disk(&p.volume, &p.app).await
+        destination.verify_migrated_disk(&p.volume, &p.app).await?;
+        Ok(Progress::Complete)
     }
 
     async fn restore_source(
@@ -524,12 +561,16 @@ impl CustomerVolumes {
             return Ok(());
         }
         if !migration.verified {
-            if let Err(error) = self.copy_and_attach(host, p, &dir, &mut migration, attempt).await {
-                let reason =
-                    StateMessage::new(format!("migration failed; serving the shared volume: {error}"));
-                migration.source = SourceState::Restoring { deployment, reason };
-                migration.save(&dir)?;
-                return self.restore_source(p, &dir, &mut migration).await;
+            match self.copy_and_attach(host, p, &dir, &mut migration, attempt).await {
+                Ok(Progress::WaitingForCapacity) => return Ok(()),
+                Ok(Progress::Complete) => {}
+                Err(error) => {
+                    let reason =
+                        StateMessage::new(format!("migration failed; serving the shared volume: {error}"));
+                    migration.source = SourceState::Restoring { deployment, reason };
+                    migration.save(&dir)?;
+                    return self.restore_source(p, &dir, &mut migration).await;
+                }
             }
             migration.verified = true;
             migration.committed = true;
@@ -584,6 +625,60 @@ impl CustomerVolumes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_sleeping_source_waits_for_group_capacity_without_starting_a_cutover() {
+        use crate::test_support::*;
+        let host = test_host().await;
+        let directory = tempfile::tempdir().unwrap();
+        let placement = Placement {
+            app: app_id(),
+            volume: volume_id(),
+            endpoint: "https://objects.example.com".into(),
+            bucket: "example".into(),
+            prefix: protocol::ObjectKey::parse("data").unwrap(),
+        };
+        let mut migration = Migration::new();
+        migration.source = SourceState::Fenced;
+        migration.save(directory.path()).unwrap();
+        let journal = directory.path().join(JOURNAL);
+        let before = std::fs::read(&journal).unwrap();
+        let snapshot = crate::adapters::vm::snapshot::snapshot_paths(&host.config.snapshot_dir, &app_id());
+        std::fs::create_dir_all(&snapshot.directory).unwrap();
+        std::fs::write(&snapshot.stamp_path, "sleeping").unwrap();
+        let source = desired_instance(|instance| {
+            instance.activation_group = Some(protocol::ActivationGroupId::parse("pool").unwrap());
+            instance.desired_state = DesiredInstanceState::OnRequest;
+        });
+        let mut pinned = source.clone();
+        pinned.app_id = AppId::parse("pinned").unwrap();
+        pinned.desired_state = DesiredInstanceState::Running;
+        host.cache.lock().await.accept(desired_state(|d| {
+            d.activation_groups.push(
+                serde_json::from_value(serde_json::json!({
+                    "id":"pool", "maxActive":1, "eviction":{"kind":"none"}
+                }))
+                .unwrap(),
+            );
+            d.instances = vec![source, pinned];
+        }));
+
+        let outcome = CustomerVolumes::stop_source(
+            host.volumes.as_ref(),
+            &host,
+            &placement,
+            directory.path(),
+            &mut migration,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Progress::WaitingForCapacity);
+        assert!(host.vms.calls().is_empty());
+        assert!(!migration.needs_guest_freeze);
+        assert_eq!(std::fs::read(journal).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(snapshot.stamp_path).unwrap(), "sleeping");
+        assert!(!host.state.has_guest_start(&app_id()));
+    }
 
     #[test]
     fn verified_and_legacy_fenced_journals_never_route_to_shared_by_default() {
