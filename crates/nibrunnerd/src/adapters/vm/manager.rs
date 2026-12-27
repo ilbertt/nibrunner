@@ -433,7 +433,9 @@ impl VmManager {
         .await;
         if let Err(error) = recovered {
             tracing::error!(%app_id, error = %error.message(), "the tenant could not resume after a refused sleep");
-            self.processes.stop(app_id).await;
+            if let Err(error) = self.processes.stop(app_id).await {
+                tracing::error!(%app_id, %error, "could not stop the frozen guest");
+            }
         }
     }
 
@@ -485,17 +487,17 @@ impl VmManager {
             )
             .await?;
             // Publication keeps the paused VMM alive so a failed seal can recover its memory.
-            self.publish_sleep_snapshot(staged, paths, stamp).await
+            let bytes = self.publish_sleep_snapshot(staged, paths, stamp).await?;
+            self.processes.stop(&request.app_id).await?;
+            Ok(bytes)
         }
         .await;
-        if outcome.is_ok() {
-            self.processes.stop(&request.app_id).await;
-        } else {
+        if outcome.is_err() {
             self.discard_snapshot(&request.app_id);
         }
         if let Some(memory) = memory.as_mut() {
             if let Err(error) = memory.restore() {
-                self.processes.stop(&request.app_id).await;
+                self.processes.stop(&request.app_id).await?;
                 return Err(VmError::Host(format!(
                     "the VM's memory ceiling could not be restored: {error}"
                 )));
@@ -615,9 +617,10 @@ impl Vmm for VmManager {
         .await
         {
             let error = self.startup_failure(&app_id, error);
-            self.processes.stop(&app_id).await;
+            let stopped = self.processes.stop(&app_id).await;
             self.cron_registration.detach(&app_id).await;
             self.logs.detach(&app_id).await;
+            stopped?;
             return Err(error);
         }
         let total = staged.elapsed();
@@ -800,7 +803,7 @@ impl Vmm for VmManager {
         };
         let cleanup_started_at = Instant::now();
         if outcome.is_err() {
-            self.processes.stop(&request.app_id).await;
+            self.processes.stop(&request.app_id).await?;
         }
         self.discard_snapshot(&request.app_id);
         for name in ["state", "memory"] {
@@ -841,8 +844,7 @@ impl Vmm for VmManager {
 
     async fn stop(&self, app_id: &AppId) -> Result<(), VmError> {
         self.discard_snapshot(app_id);
-        self.processes.stop(app_id).await;
-        Ok(())
+        self.processes.stop(app_id).await
     }
 
     async fn discard(&self, app_id: &AppId) -> Result<(), VmError> {
@@ -1146,7 +1148,7 @@ mod tests {
                 .guest_image_version,
             Some(fixture.manager.guest_image_version.clone())
         );
-        fixture.manager.processes.stop(&app_id()).await;
+        fixture.manager.processes.stop(&app_id()).await.unwrap();
     }
 
     #[tokio::test]
@@ -1403,7 +1405,7 @@ mod tests {
         let calls = calls.lock().unwrap().clone();
         assert_eq!(calls[0], "SLEEP");
         assert!(calls[1] == "WAKE");
-        fixture.manager.processes.stop(&app_id()).await;
+        fixture.manager.processes.stop(&app_id()).await.unwrap();
     }
 
     fn suspend_request() -> SuspendRequest {
@@ -1429,7 +1431,7 @@ mod tests {
             assert!(!snapshot_paths(&fixture.manager.snapshot_dir, &app_id())
                 .stamp_path
                 .exists());
-            fixture.manager.processes.stop(&app_id()).await;
+            fixture.manager.processes.stop(&app_id()).await.unwrap();
         }
     }
 
@@ -1473,7 +1475,7 @@ mod tests {
         assert_eq!(&calls[..2], ["/vm", "WAKE"]);
         assert!(calls[2].starts_with("GO "));
         assert_eq!(fixture.network.neighbours().len(), 1);
-        fixture.manager.processes.stop(&app_id()).await;
+        fixture.manager.processes.stop(&app_id()).await.unwrap();
     }
 
     #[tokio::test]
@@ -1487,7 +1489,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, VmError::SnapshotUnusable { .. }));
         assert!(fixture.network.neighbours().is_empty());
-        fixture.manager.processes.stop(&app_id()).await;
+        fixture.manager.processes.stop(&app_id()).await.unwrap();
     }
 
     fn config_drive(working_dir: &Path) -> String {

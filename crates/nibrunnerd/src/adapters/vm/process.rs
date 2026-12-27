@@ -1,12 +1,17 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
+use nix::errno::Errno;
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
 use protocol::AppId;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::vm::status::{VmExit, VmStatus};
-use crate::json_store::{make_directory, read_json, write_json};
+use crate::json_store::{make_directory, read_bytes, read_json, write_json};
+use crate::ports::VmError;
 
 const JAILER: &[u8] = include_bytes!(env!("NIBRUNNER_JAILER_PATH"));
 const FIRECRACKER: &[u8] = include_bytes!(env!("NIBRUNNER_FIRECRACKER_PATH"));
@@ -364,26 +369,33 @@ impl VmProcesses {
         Ok(record)
     }
 
-    pub async fn stop(&self, app_id: &AppId) {
-        let Some(mut record) = self.read_record(app_id) else {
-            return;
+    pub async fn stop(&self, app_id: &AppId) -> Result<(), VmError> {
+        let path = self.record_path(app_id);
+        let Some(bytes) = read_bytes(&path).map_err(|error| VmError::Host(error.message()))? else {
+            return Ok(());
         };
+        let mut record: VmRecord = serde_json::from_slice(&bytes)
+            .map_err(|error| VmError::Host(format!("cannot identify the microVM for {app_id}: {error}")))?;
+        if record.app_id != *app_id {
+            return Err(VmError::Host(format!(
+                "the process record for {app_id} names a different app"
+            )));
+        }
+        if record.host_boot_id != self.boot_id || record.exit().is_some() {
+            return Ok(());
+        }
         record.stop_requested = true;
         let _ = self.write_record(&record);
-        if !is_alive(record.pid) {
-            return;
-        }
-        signal(record.pid, libc::SIGTERM);
-        let deadline =
-            std::time::Duration::from_millis(guest_contract::control::GUEST_SHUTDOWN_GRACE_MS + 5_000);
-        let started = std::time::Instant::now();
-        while started.elapsed() < deadline {
-            if !is_alive(record.pid) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        signal(record.pid, libc::SIGKILL);
+        terminate(
+            record.pid,
+            Duration::from_millis(guest_contract::control::GUEST_SHUTDOWN_GRACE_MS + 5_000),
+        )
+        .await
+        .map_err(|error| {
+            VmError::Host(format!(
+                "could not confirm the microVM for {app_id} exited: {error}"
+            ))
+        })
     }
 }
 
@@ -420,25 +432,34 @@ pub(super) fn has_kvm_entry_failure(tail: &str, app_id: &AppId) -> bool {
 }
 
 fn is_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    #[allow(
-        unsafe_code,
-        reason = "asking the kernel whether a pid exists has no safe spelling"
-    )]
-    unsafe {
-        libc::kill(pid, 0) == 0
-    }
+    pid > 0 && kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH)
 }
 
-fn signal(pid: i32, signal: libc::c_int) {
-    if pid > 0 {
-        #[allow(unsafe_code, reason = "signalling a recorded pid has no safe spelling")]
-        unsafe {
-            libc::kill(pid, signal);
+async fn terminate(pid: i32, grace: Duration) -> std::io::Result<()> {
+    if pid <= 0 {
+        return Ok(());
+    }
+    for (signal, wait) in [
+        (Signal::SIGTERM, grace),
+        (Signal::SIGKILL, Duration::from_secs(5)),
+    ] {
+        match kill(Pid::from_raw(pid), signal) {
+            Ok(()) => {}
+            Err(Errno::ESRCH) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            if !is_alive(pid) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+    if is_alive(pid) {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -736,8 +757,6 @@ mod tests {
         assert!(!is_alive(0));
         assert!(!is_alive(-1));
         assert!(is_alive(std::process::id() as i32));
-        signal(0, libc::SIGTERM);
-        signal(-1, libc::SIGTERM);
     }
 
     #[test]
@@ -820,7 +839,7 @@ mod tests {
             .spawn_test_process(&app_id(), &lingering, &working_dir, None)
             .await
             .unwrap();
-        signal(record.pid, libc::SIGKILL);
+        kill(Pid::from_raw(record.pid), Signal::SIGKILL).unwrap();
 
         for _ in 0..200 {
             if processes
@@ -856,10 +875,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_forced_stop_waits_for_the_process_to_be_reaped() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let (stopped, reaped) = tokio::join!(
+            async {
+                terminate(pid, Duration::ZERO).await.unwrap();
+                !is_alive(pid)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                child.wait().await.unwrap()
+            }
+        );
+        assert!(!reaped.success());
+        assert!(stopped);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_launch_record_cannot_confirm_a_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let processes = processes(directory.path());
+        for corrupt in ["", "{"] {
+            std::fs::write(processes.record_path(&app_id()), corrupt).unwrap();
+            assert!(processes.stop(&app_id()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn stopping_a_microvm_this_host_holds_no_record_of_asks_nothing_of_the_kernel() {
         let directory = tempfile::tempdir().unwrap();
         let processes = processes(directory.path());
-        processes.stop(&app_id()).await;
+        processes.stop(&app_id()).await.unwrap();
         assert!(processes.read_record(&app_id()).is_none());
     }
 
@@ -881,7 +932,7 @@ mod tests {
                 jail_uid: None,
             })
             .unwrap();
-        processes.stop(&app_id()).await;
+        processes.stop(&app_id()).await.unwrap();
         assert!(processes.read_record(&app_id()).unwrap().stop_requested);
     }
 }
