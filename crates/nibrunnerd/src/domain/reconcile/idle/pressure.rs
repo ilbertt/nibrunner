@@ -94,7 +94,7 @@ impl Pool {
         if host.refresh_http_metrics().await.is_err() {
             return false;
         }
-        let snapshot = host.state.snapshot().await;
+        let mut snapshot = host.state.snapshot().await;
         loop {
             let candidates = live.iter().filter_map(|app| self.candidate(host, &snapshot, app));
             let selection = eviction::select(&self.policy, candidates, crate::clock::now_ms());
@@ -115,15 +115,25 @@ impl Pool {
             if !current.contains(&app) {
                 continue;
             }
-            let latest = host.state.snapshot().await;
-            let Some(mut candidate) = self.candidate(host, &latest, &app) else {
+            if host.refresh_http_metrics().await.is_err() {
+                return false;
+            }
+            snapshot = host.state.snapshot().await;
+            let Some(mut candidate) = self.candidate(host, &snapshot, &app) else {
                 continue;
             };
+            // A request can finish after selection and before the worker grants the lease.
+            // That can change the ranking even when the minimum idle time is zero.
             candidate.last_used_at_ms = candidate.last_used_at_ms.max(http.last_completed_request_ms());
-            if eviction::select(&self.policy, [candidate], crate::clock::now_ms())
-                .victim
-                .is_none()
-            {
+            let peers = live
+                .intersection(&current)
+                .filter_map(|peer| self.candidate(host, &snapshot, peer));
+            let ranked = eviction::select(
+                &self.policy,
+                std::iter::once(candidate).chain(peers),
+                crate::clock::now_ms(),
+            );
+            if ranked.victim.as_ref() != Some(&app) {
                 continue;
             }
             if self.changed.has_changed().unwrap_or(true) {
@@ -258,6 +268,43 @@ mod tests {
         let host = group(ActivationGroupEviction::None {}).await;
         reclaim_excess(&host).await;
         assert!(host.vms.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_completed_during_selection_changes_lru_but_keeps_fifo_order() {
+        for (policy, expected) in [
+            (ActivationGroupEviction::Lru {}, "pinned"),
+            (ActivationGroupEviction::Fifo {}, "dynamic"),
+        ] {
+            let host = group(policy).await;
+            let id = AppId::parse("dynamic").unwrap();
+            let peer = AppId::parse("pinned").unwrap();
+            let mut d = host.cache.lock().await.latest().unwrap().clone();
+            d.instances[0].desired_state = DesiredInstanceState::OnRequest;
+            host.cache.lock().await.accept(d);
+            host.state
+                .update_record(&peer, |record| {
+                    record.on_request = true;
+                    record.started_at = Some(Timestamp::from_epoch_ms(3));
+                    record.health.ready_at = Some(Timestamp::from_epoch_ms(4));
+                })
+                .await;
+            let held = host.state.transition(&id).await;
+            let mut reclaim = Box::pin(reclaim_excess(&host));
+            assert!(futures::poll!(&mut reclaim).is_pending());
+            drop(host.metrics.proxy.open(&id));
+            drop(held);
+            reclaim.await;
+            assert_eq!(host.vms.calls(), vec![VmCall::Sleep]);
+            assert_eq!(
+                host.state
+                    .record(&AppId::parse(expected).unwrap())
+                    .await
+                    .unwrap()
+                    .state,
+                InstanceState::Idle
+            );
+        }
     }
 
     #[tokio::test]
