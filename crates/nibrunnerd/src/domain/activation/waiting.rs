@@ -1,0 +1,342 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
+use std::time::Duration;
+
+use protocol::{ActivationGroupId, AppId, DeploymentId, DesiredInstance, DesiredInstanceState};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::config::ActivationGroupsConfig;
+use crate::ports::{WakeFailure, WakeRefusal};
+
+#[derive(PartialEq, Eq, Clone)]
+struct Request {
+    app: AppId,
+    deployment: DeploymentId,
+}
+
+impl Request {
+    fn matches(&self, wanted: &DesiredInstance) -> bool {
+        self.app == wanted.app_id && self.deployment == wanted.deployment_id
+    }
+}
+
+struct Entry {
+    request: Request,
+    callers: usize,
+}
+
+type Lines = BTreeMap<ActivationGroupId, VecDeque<Entry>>;
+
+pub(crate) struct Waiters {
+    lines: Mutex<Lines>,
+    changed: watch::Sender<()>,
+}
+
+impl Default for Waiters {
+    fn default() -> Self {
+        Self {
+            lines: Mutex::default(),
+            changed: watch::Sender::new(()),
+        }
+    }
+}
+
+impl Waiters {
+    fn lines(&self) -> MutexGuard<'_, Lines> {
+        self.lines.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn notify(&self) {
+        if self.changed.receiver_count() > 0 {
+            self.changed.send_replace(());
+        }
+    }
+
+    pub(crate) fn may_start(&self, wanted: &DesiredInstance) -> bool {
+        let Some(id) = &wanted.activation_group else {
+            return true;
+        };
+        wanted.desired_state == DesiredInstanceState::Running
+            || self
+                .lines()
+                .get(id)
+                .and_then(|line| line.front())
+                .is_none_or(|head| head.request.matches(wanted))
+    }
+
+    pub(crate) fn join(
+        self: &Arc<Self>,
+        group: &ActivationGroupId,
+        wanted: &DesiredInstance,
+        settings: ActivationGroupsConfig,
+        deadline: Instant,
+    ) -> Result<Ticket, WakeRefusal> {
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        let mut lines = self.lines();
+        let line = lines.entry(group.clone()).or_default();
+        let request = Request {
+            app: wanted.app_id.clone(),
+            deployment: wanted.deployment_id.clone(),
+        };
+        if let Some(entry) = line.iter_mut().find(|entry| entry.request == request) {
+            entry.callers += 1;
+        } else {
+            if line.len() >= settings.max_waiting_per_group.get() as usize {
+                return Err(WakeRefusal::Failed {
+                    kind: WakeFailure::GroupQueueFull,
+                    reason: "the activation group queue is full".into(),
+                });
+            }
+            line.push_back(Entry {
+                request: request.clone(),
+                callers: 1,
+            });
+        }
+        Ok(Ticket {
+            group: group.clone(),
+            request,
+            waiters: self.clone(),
+            changes: self.changed.subscribe(),
+            deadline,
+        })
+    }
+}
+
+pub(crate) fn expired() -> WakeRefusal {
+    WakeRefusal::Failed {
+        kind: WakeFailure::GroupTimeout,
+        reason: "the activation group did not free a place in time".into(),
+    }
+}
+
+pub(crate) struct Ticket {
+    group: ActivationGroupId,
+    request: Request,
+    waiters: Arc<Waiters>,
+    changes: watch::Receiver<()>,
+    deadline: Instant,
+}
+
+impl Ticket {
+    pub(crate) fn current(&self, wanted: &DesiredInstance) -> bool {
+        self.request.matches(wanted) && Some(&self.group) == wanted.activation_group.as_ref()
+    }
+
+    pub(crate) async fn changed(&mut self, desired: &mut watch::Receiver<u64>) -> Result<(), WakeRefusal> {
+        loop {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(self.deadline) => return Err(expired()),
+                _ = desired.changed() => return Ok(()),
+                _ = self.changes.changed() => {
+                    let lines = self.waiters.lines();
+                    if lines.get(&self.group).and_then(|line| line.front()).is_some_and(|head| head.request == self.request) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut lines = self.waiters.lines();
+        let Some(line) = lines.get_mut(&self.group) else {
+            return;
+        };
+        let Some(index) = line.iter().position(|entry| entry.request == self.request) else {
+            return;
+        };
+        line[index].callers -= 1;
+        if line[index].callers != 0 {
+            return;
+        }
+        line.remove(index);
+        if line.is_empty() {
+            lines.remove(&self.group);
+        } else if index == 0 {
+            drop(lines);
+            self.waiters.notify();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::desired_instance;
+
+    fn member(name: &str) -> DesiredInstance {
+        desired_instance(|d| {
+            d.app_id = AppId::parse(name).unwrap();
+            d.desired_state = DesiredInstanceState::OnRequest;
+            d.activation_group = Some(ActivationGroupId::parse("one").unwrap());
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_demand_shares_one_place_and_cancellation_advances_fifo() {
+        let waiters = Arc::new(Waiters::default());
+        let a = member("a");
+        let b = member("b");
+        let c = member("c");
+        let group = a.activation_group.as_ref().unwrap();
+        let settings = ActivationGroupsConfig {
+            wait_timeout_ms: 500,
+            max_waiting_per_group: 2.try_into().unwrap(),
+        };
+        let join = |app| waiters.join(group, app, settings, Instant::now() + Duration::from_millis(500));
+        let first = join(&a).unwrap();
+        let second = join(&a).unwrap();
+        let mut next = join(&b).unwrap();
+        assert!(matches!(
+            join(&c),
+            Err(WakeRefusal::Failed {
+                kind: WakeFailure::GroupQueueFull,
+                ..
+            })
+        ));
+        let (_tx, mut desired) = watch::channel(0);
+        let mut ready = Box::pin(next.changed(&mut desired));
+        drop(first);
+        waiters.notify();
+        assert!(futures::poll!(&mut ready).is_pending());
+        assert!(!waiters.may_start(&b));
+        drop(second);
+        ready.await.unwrap();
+        assert!(waiters.may_start(&b));
+        assert!(!waiters.may_start(&c));
+        drop(next);
+        assert!(waiters.lines().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_activity_cannot_extend_a_queue_deadline() {
+        let waiters = Arc::new(Waiters::default());
+        let a = member("a");
+        let group = a.activation_group.as_ref().unwrap();
+        let settings = ActivationGroupsConfig {
+            wait_timeout_ms: 10,
+            max_waiting_per_group: 1.try_into().unwrap(),
+        };
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let mut ticket = waiters.join(group, &a, settings, deadline).unwrap();
+        let (_tx, mut desired) = watch::channel(0);
+        waiters.notify();
+        ticket.changed(&mut desired).await.unwrap();
+        assert_eq!(ticket.changed(&mut desired).await, Err(expired()));
+        assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
+        assert_eq!(
+            waiters.join(group, &a, settings, Instant::now()).err(),
+            Some(expired())
+        );
+    }
+    async fn saturated_host(limit_ms: u64) -> (crate::test_support::TestHost, tokio::net::TcpListener) {
+        use crate::test_support::*;
+        let mut host = test_host().await;
+        Arc::get_mut(&mut host.host).unwrap().config.activation_groups = Some(ActivationGroupsConfig {
+            wait_timeout_ms: limit_ms,
+            max_waiting_per_group: 1.try_into().unwrap(),
+        });
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
+        host.state.modify(|s| s.isolated = true).await;
+        host.state
+            .put_record(instance_record(|r| {
+                r.state = protocol::InstanceState::Idle;
+                r.on_request = true;
+                r.guest_ipv4 = Some(crate::domain::health::probe::loopback());
+                r.http_port = protocol::HttpPort::new(listener.local_addr().unwrap().port()).unwrap();
+            }))
+            .await;
+        let mut pinned = member("pinned");
+        pinned.desired_state = DesiredInstanceState::Running;
+        host.cache.lock().await.accept(desired_state(|d| {
+            d.activation_groups.push(
+                serde_json::from_value(serde_json::json!({
+                    "id":"one","maxActive":1,"eviction":{"kind":"none"}
+                }))
+                .unwrap(),
+            );
+            d.instances = vec![member("app-1"), pinned];
+        }));
+        (host, listener)
+    }
+
+    #[tokio::test]
+    async fn growing_a_group_releases_one_shared_wake_without_a_reconcile_tick() {
+        use crate::ports::{VmCall, Waker};
+        use crate::test_support::app_id;
+        let (host, _listener) = saturated_host(10_000).await;
+        let waker = crate::domain::waker::AppWaker::new(host.arc().clone());
+        let id = app_id();
+        let mut request = Box::pin(waker.wake(&id));
+        assert!(futures::poll!(&mut request).is_pending());
+        let mut follower = Box::pin(waker.wake(&id));
+        assert!(futures::poll!(&mut follower).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while host.state.waiting.lines().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            drop(host.state.transition(&id).await);
+            assert!(host.vms.calls().is_empty());
+            let mut desired = host.cache.lock().await.latest().unwrap().clone();
+            desired.activation_groups[0].max_active = 2.try_into().unwrap();
+            host.cache.lock().await.accept(desired);
+            drop(request);
+            follower.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(host.vms.calls(), vec![VmCall::Wake]);
+        assert!(host.state.waiting.lines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_timeouts_release_the_queue_and_never_consume_boot_capacity() {
+        use crate::ports::Waker;
+        for wait_ms in [0, 1000] {
+            let (host, _listener) = saturated_host(wait_ms).await;
+            let waker = crate::domain::waker::AppWaker::new(host.arc().clone());
+            tokio::time::pause();
+            let now = Instant::now();
+            let result = waker.wake(&crate::test_support::app_id()).await;
+            assert_eq!(result, Err(expired()));
+            let deadline = Duration::from_millis(wait_ms);
+            // The paused clock can land on the following millisecond of Tokio's timer wheel.
+            assert!((deadline..=deadline + Duration::from_millis(1)).contains(&now.elapsed()));
+            tokio::time::resume();
+            assert!(host.state.waiting.lines().is_empty());
+            assert!(host.vms.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_only_request_gives_back_its_place_in_line() {
+        use crate::ports::Waker;
+        let (host, _listener) = saturated_host(10_000).await;
+        let waker = crate::domain::waker::AppWaker::new(host.arc().clone());
+        let id = crate::test_support::app_id();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut request = Box::pin(waker.wake(&id));
+            assert!(futures::poll!(&mut request).is_pending());
+            while host.state.waiting.lines().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            drop(request);
+            while !host.state.waiting.lines().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.vms.calls().is_empty());
+    }
+}

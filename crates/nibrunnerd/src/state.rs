@@ -8,6 +8,7 @@ use protocol::{
 };
 use tokio::sync::{Notify, OwnedMutexGuard, RwLock};
 
+use crate::domain::activation::waiting::Waiters;
 use crate::domain::backoff::AttemptWindow;
 use crate::domain::metrics::converge::Deploy;
 use crate::domain::report::InstanceRecord;
@@ -58,18 +59,20 @@ type Transitions = BTreeMap<AppId, Arc<tokio::sync::Mutex<()>>>;
 type GuestOperations = Arc<Mutex<BTreeMap<AppId, usize>>>;
 
 pub struct GuestActivity {
+    waiting: Arc<Waiters>,
     operations: GuestOperations,
     app_id: AppId,
 }
 
 impl GuestActivity {
-    fn new(operations: GuestOperations, app_id: &AppId) -> Self {
+    fn new(operations: GuestOperations, app_id: &AppId, waiting: Arc<Waiters>) -> Self {
         {
             let mut held = operations.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *held.entry(app_id.clone()).or_default() += 1;
         }
         Self {
             operations,
+            waiting,
             app_id: app_id.clone(),
         }
     }
@@ -92,6 +95,8 @@ impl Drop for GuestActivity {
             *count -= 1;
             if *count == 0 {
                 operations.remove(&self.app_id);
+                drop(operations);
+                self.waiting.notify();
             }
         }
     }
@@ -104,6 +109,7 @@ pub struct HostState {
     transitions: Mutex<Transitions>,
     guest_operations: GuestOperations,
     guest_starts: GuestOperations,
+    pub(crate) waiting: Arc<Waiters>,
 }
 
 impl HostState {
@@ -115,6 +121,7 @@ impl HostState {
             transitions: Mutex::new(BTreeMap::new()),
             guest_operations: Arc::new(Mutex::new(BTreeMap::new())),
             guest_starts: Arc::new(Mutex::new(BTreeMap::new())),
+            waiting: Arc::default(),
         })
     }
 
@@ -145,7 +152,7 @@ impl HostState {
     }
 
     pub fn guest_activity(&self, app_id: &AppId) -> GuestActivity {
-        GuestActivity::new(self.guest_operations.clone(), app_id)
+        GuestActivity::new(self.guest_operations.clone(), app_id, self.waiting.clone())
     }
 
     pub fn has_guest_activity(&self, app_id: &AppId) -> bool {
@@ -153,7 +160,7 @@ impl HostState {
     }
 
     pub fn guest_start(&self, app_id: &AppId) -> GuestActivity {
-        GuestActivity::new(self.guest_starts.clone(), app_id)
+        GuestActivity::new(self.guest_starts.clone(), app_id, self.waiting.clone())
     }
 
     pub fn has_guest_start(&self, app_id: &AppId) -> bool {
@@ -191,6 +198,7 @@ impl HostState {
 
     pub async fn drop_record(&self, app_id: &AppId) {
         self.snapshot.write().await.records.remove(app_id);
+        self.waiting.notify();
     }
 
     pub async fn mark_active(&self, app_id: &AppId, now_ms: i64) {
@@ -207,6 +215,7 @@ impl HostState {
             snapshot.snapshotting.insert(app_id.clone());
         } else {
             snapshot.snapshotting.remove(app_id);
+            self.waiting.notify();
         }
     }
 
