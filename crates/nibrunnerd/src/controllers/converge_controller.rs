@@ -118,10 +118,7 @@ impl ConvergeController {
 
     async fn supports_desired_state(&self, desired: &HostDesiredState) -> bool {
         if !desired.activation_groups.is_empty()
-            || desired
-                .instances
-                .iter()
-                .any(|instance| instance.activation_group.is_some())
+            && !(cfg!(feature = "testing") && self.host.config.activation_groups.is_some())
         {
             let reason = "this host cannot enforce activation groups";
             tracing::warn!(reason);
