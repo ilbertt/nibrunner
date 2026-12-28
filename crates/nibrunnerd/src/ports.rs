@@ -199,6 +199,10 @@ pub trait Vmm: Send + Sync {
     async fn tap_names(&self) -> Vec<String>;
     /// An absent entry means ownership could not be verified. A missing process record has a default status.
     async fn statuses(&self, app_ids: &[AppId]) -> BTreeMap<AppId, VmStatus>;
+    /// The launch time of a verified running snapshot with no pending VMM stop.
+    async fn verified_restore_start_ms(&self, _app_id: &AppId) -> Option<i64> {
+        None
+    }
     async fn adopted_app_ids(&self) -> Vec<AppId>;
     /// Listen again for the log output of a microVM adopted from an earlier daemon run. The
     /// guest keeps its end of the socket across a daemon restart, but a fresh receiver never

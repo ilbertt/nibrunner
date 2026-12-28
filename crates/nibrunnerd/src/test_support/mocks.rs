@@ -117,6 +117,7 @@ pub struct VmmSpy {
     removed_taps: Arc<Mutex<Vec<String>>>,
     present_taps: Arc<Mutex<Vec<String>>>,
     status: Arc<Mutex<VmStatus>>,
+    running_since: Arc<Mutex<Option<i64>>>,
     hidden: Arc<Mutex<Option<AppId>>>,
     on_boot: Arc<Mutex<Option<VmError>>>,
     on_stop: Arc<Mutex<Option<VmError>>>,
@@ -133,6 +134,7 @@ impl Default for VmmSpy {
             removed_taps: shared(Vec::new()),
             present_taps: shared(Vec::new()),
             status: shared(VmStatus::default()),
+            running_since: shared(None),
             hidden: shared(None),
             on_boot: shared(None),
             on_stop: shared(None),
@@ -163,6 +165,11 @@ impl VmmSpy {
 
     pub fn set_status(&self, status: VmStatus) {
         *self.status.lock().expect("no panic holds this lock") = status;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_running_since(&self, started_at_ms: i64) {
+        *self.running_since.lock().expect("no panic holds this lock") = Some(started_at_ms);
     }
 
     pub fn refuse_sleep(&self, error: VmError) {
@@ -254,6 +261,9 @@ pub(crate) fn vmm_under(directory: PathBuf) -> (Arc<MockVmm>, VmmSpy) {
             .map(|app_id| (app_id.clone(), status))
             .collect()
     });
+    let running_since = spy.running_since.clone();
+    vms.expect_verified_restore_start_ms()
+        .returning(move |_| held(&running_since));
     let adopted = spy.adopted.clone();
     vms.expect_adopted_app_ids().returning(move || held(&adopted));
     vms.expect_readopt().returning(|_: &AppId| Ok(()));

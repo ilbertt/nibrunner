@@ -724,6 +724,77 @@ async fn boot_instance(host: &Host, desired: &DesiredInstance, reason: BootReaso
     }
 }
 
+fn may_have_missed_restore(record: &InstanceRecord) -> bool {
+    record.stop_requested
+        && record.desired_running
+        && record.on_request
+        && record.started_at.is_some()
+        && record.start_attempts == NO_START_ATTEMPTS
+        && matches!(record.state, InstanceState::Idle | InstanceState::Stopping)
+}
+
+fn wants_same_guest(wanted: &DesiredInstance, record: &InstanceRecord) -> bool {
+    wanted.app_id == record.app_id
+        && wanted.desired_state == DesiredInstanceState::OnRequest
+        && wanted.deployment_id == record.deployment_id
+        && wanted.volume_id == record.volume_id
+}
+
+// The caller holds the app transition. A stop of the original guest can precede the
+// VMM's own stop flag, but its process cannot have started after that activation.
+async fn recover_restore(host: &Host, record: &InstanceRecord) -> bool {
+    let app = &record.app_id;
+    let Some(started_at_ms) = host.vms.verified_restore_start_ms(app).await else {
+        return false;
+    };
+    if record
+        .started_at
+        .as_ref()
+        .is_none_or(|old| started_at_ms <= old.epoch_ms())
+        || started_at_ms > now_ms()
+    {
+        return false;
+    }
+    let cache = host.cache.lock().await;
+    if !cache.latest().is_some_and(|desired| {
+        desired
+            .instances
+            .iter()
+            .any(|wanted| wants_same_guest(wanted, record))
+    }) {
+        return false;
+    }
+    let recovered = host
+        .state
+        .modify(|snapshot| {
+            let Some(latest) = snapshot.records.get_mut(app) else {
+                return false;
+            };
+            if snapshot.snapshotting.contains(app)
+                || !latest.has_same_start(record)
+                || latest.volume_id != record.volume_id
+                || !may_have_missed_restore(latest)
+            {
+                return false;
+            }
+            latest.state = InstanceState::Starting;
+            latest.started_at = Some(protocol::Timestamp::from_epoch_ms(started_at_ms));
+            latest.health = initial_tracker();
+            latest.stop_requested = false;
+            latest.message = None;
+            snapshot.next_probe_at_ms.remove(app);
+            snapshot.last_active_at_ms.insert(app.clone(), now_ms());
+            true
+        })
+        .await;
+    if recovered {
+        tracing::info!(%app, started_at_ms, "recovered an interrupted snapshot restore");
+        host.state.signal_refresh();
+        host.state.signal_report();
+    }
+    recovered
+}
+
 pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<WakeOutcome, WakeRefusal> {
     let would_not_start = |reason: String| WakeRefusal::Failed {
         kind: WakeFailure::WouldNotStart,
@@ -738,6 +809,14 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
         .get(&desired.app_id)
         .ok_or_else(|| would_not_start("the microVM status could not be verified".into()))?;
     if status.active {
+        if let Some(record) = host
+            .state
+            .record(&desired.app_id)
+            .await
+            .filter(|record| may_have_missed_restore(record) && wants_same_guest(desired, record))
+        {
+            recover_restore(host, &record).await;
+        }
         return Ok(WakeOutcome::AlreadyRunning);
     }
     let starting = groups::reserve(host, desired)
@@ -916,6 +995,14 @@ async fn settle(
     // A live VMM can precede guest networking; an early TCP connect can wait for a SYN retransmission.
     if host.state.has_guest_start(&record.app_id) {
         return;
+    }
+    if status.active && !snapshotting && may_have_missed_restore(&record) {
+        let Some(_transition) = host.state.try_transition(&record.app_id) else {
+            return;
+        };
+        if recover_restore(host, &record).await {
+            return;
+        }
     }
     let (health, validated_at) = if status.active && due {
         let probed = std::time::Instant::now();
@@ -2596,6 +2683,149 @@ mod tests {
         assert_eq!(record.health.consecutive_failures, 0, "it is never asked again");
         assert_eq!(record.message, None);
         assert_eq!(record.validated_at, validated_at);
+    }
+
+    async fn interrupted_restore(state: InstanceState, wanted: DesiredInstance) -> TestHost {
+        let host = test_host().await;
+        host.slot_for(&app_id()).await.unwrap();
+        host.vms.set_status(up());
+        host.cache.lock().await.accept(desired_state(|document| {
+            document.instances = vec![wanted];
+        }));
+        let mut record = well_until_now(listening().await);
+        record.state = state;
+        record.on_request = true;
+        record.stop_requested = true;
+        record.validated_at = record.started_at.clone();
+        record.health.ready_at = record.started_at.clone();
+        record.health.consecutive_successes = 2;
+        record.health_check = protocol::HealthCheck::Tcp {
+            probe: protocol::Probe {
+                healthy_threshold: 2,
+                ..*TCP_HEALTH_CHECK.probe()
+            },
+        };
+        host.state.put_record(record).await;
+        host
+    }
+
+    #[tokio::test]
+    async fn a_restore_missing_its_completion_update_converges_on_fresh_probes_and_sleeps_again() {
+        for state in [InstanceState::Idle, InstanceState::Stopping] {
+            let host = interrupted_restore(state, on_request()).await;
+            let started = now_ms();
+            host.vms.verify_running_since(started);
+            let before = host.state.record(&app_id()).await.unwrap();
+            refresh_states(host.arc()).await;
+            let recovered = host.state.record(&app_id()).await.unwrap();
+            assert_eq!(recovered.state, InstanceState::Starting);
+            assert!(!recovered.stop_requested);
+            assert_eq!(
+                recovered.started_at,
+                Some(protocol::Timestamp::from_epoch_ms(started))
+            );
+            assert_eq!(recovered.health, initial_tracker());
+            assert_eq!(recovered.validated_at, before.validated_at);
+            assert_eq!(
+                resume_instance(&host, &on_request()).await.unwrap(),
+                WakeOutcome::AlreadyRunning
+            );
+            assert!(host.vms.calls().is_empty());
+
+            refresh_states(host.arc()).await;
+            let first = host.state.record(&app_id()).await.unwrap();
+            assert_eq!(first.state, InstanceState::Starting);
+            assert_eq!(first.health.consecutive_successes, 1);
+            assert_eq!(first.health.ready_at, None);
+            let ready = probed(&host).await;
+            assert!(ready.health.ready_at.is_some());
+            assert_eq!(ready.state, InstanceState::Running);
+            assert!(converge::is_converged(
+                &deployment_id(),
+                DesiredInstanceState::OnRequest,
+                Some((&ready.deployment_id, ready.state))
+            ));
+
+            measured_quiet_since(
+                &host.state,
+                &app_id(),
+                now_ms() - protocol::DEFAULT_IDLE_TIMEOUT_MS as i64 - 1,
+            )
+            .await;
+            crate::domain::reconcile::idle::apply_sleep(host.arc()).await;
+            assert_eq!(host.vms.calls(), vec![crate::ports::VmCall::Sleep]);
+            assert!(host.state.record(&app_id()).await.unwrap().is_idle());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wake_can_recover_after_status_could_not_verify_the_running_guest() {
+        let host = interrupted_restore(InstanceState::Idle, on_request()).await;
+        refresh_states(host.arc()).await;
+        let stopping = host.state.record(&app_id()).await.unwrap();
+        assert_eq!(stopping.state, InstanceState::Stopping);
+        assert!(stopping.stop_requested);
+        host.state
+            .update_record(&app_id(), |record| {
+                record.health_check = protocol::HealthCheck::BootCompleted;
+                record.http_port = protocol::HttpPort::new(1).unwrap();
+            })
+            .await;
+        host.vms.verify_running_since(now_ms());
+        assert_eq!(
+            resume_instance(&host, &on_request()).await.unwrap(),
+            WakeOutcome::AlreadyRunning
+        );
+        let unready = probed(&host).await;
+        assert!(!unready.stop_requested);
+        assert_eq!(unready.state, InstanceState::Starting);
+        assert_eq!(unready.health.ready_at, None);
+        assert_eq!(unready.health.consecutive_failures, 1);
+        assert!(host.vms.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_or_replacement_in_the_latest_document_prevents_restore_recovery() {
+        let mut stopped = on_request();
+        stopped.desired_state = DesiredInstanceState::Stopped;
+        let mut replaced = on_request();
+        replaced.deployment_id = protocol::DeploymentId::parse("replacement").unwrap();
+        let mut moved = on_request();
+        moved.volume_id = VolumeId::parse("other").unwrap();
+        for wanted in [stopped, replaced, moved] {
+            let host = interrupted_restore(InstanceState::Stopping, wanted).await;
+            host.vms.verify_running_since(now_ms());
+            refresh_states(host.arc()).await;
+            resume_instance(&host, &on_request()).await.unwrap();
+            assert!(host.state.record(&app_id()).await.unwrap().stop_requested);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_is_preserved_during_transitions_and_without_a_verified_new_process() {
+        let host = interrupted_restore(InstanceState::Stopping, on_request()).await;
+        let before = host.state.record(&app_id()).await.unwrap();
+        host.vms.verify_running_since(now_ms());
+        let transition = host.state.transition(&app_id()).await;
+        refresh_states(host.arc()).await;
+        assert!(host.state.record(&app_id()).await.unwrap().stop_requested);
+        drop(transition);
+        host.state.mark_snapshotting(&app_id(), true).await;
+        refresh_states(host.arc()).await;
+        resume_instance(&host, &on_request()).await.unwrap();
+        assert!(host.state.record(&app_id()).await.unwrap().stop_requested);
+        host.state.mark_snapshotting(&app_id(), false).await;
+        host.vms.hide_status(Some(app_id()));
+        refresh_states(host.arc()).await;
+        assert!(resume_instance(&host, &on_request()).await.is_err());
+        assert!(host.state.record(&app_id()).await.unwrap().stop_requested);
+        host.vms.hide_status(None);
+        host.vms
+            .verify_running_since(before.started_at.unwrap().epoch_ms());
+        refresh_states(host.arc()).await;
+        resume_instance(&host, &on_request()).await.unwrap();
+        assert!(host.state.record(&app_id()).await.unwrap().stop_requested);
+        assert!(host.vms.calls().is_empty());
     }
 
     #[tokio::test]

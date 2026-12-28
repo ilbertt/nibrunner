@@ -886,6 +886,15 @@ impl Vmm for VmManager {
             .collect()
     }
 
+    async fn verified_restore_start_ms(&self, app_id: &AppId) -> Option<i64> {
+        let record = self.processes.restore_process(app_id)?;
+        let api = FirecrackerApi::at(self.processes.api_socket(app_id))
+            .require_process(record.pid, Some(record.jail_uid?));
+        api.is_running(&super::jailer::jail_id(app_id))
+            .await
+            .then_some(record.started_at_ms)
+    }
+
     async fn adopted_app_ids(&self) -> Vec<AppId> {
         self.processes.adopted_app_ids()
     }
