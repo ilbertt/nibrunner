@@ -438,6 +438,14 @@ mod tests {
             let now = Instant::now();
             let result = waker.wake(&crate::test_support::app_id()).await;
             assert_eq!(result, Err(expired()));
+            let refusal = host
+                .state
+                .record(&crate::test_support::app_id())
+                .await
+                .unwrap()
+                .last_activation_refusal
+                .unwrap();
+            assert_eq!(refusal.reason, protocol::ActivationRefusalReason::GroupTimeout);
             let deadline = Duration::from_millis(wait_ms);
             // The paused clock can land on the following millisecond of Tokio's timer wheel.
             assert!((deadline..=deadline + Duration::from_millis(1)).contains(&now.elapsed()));

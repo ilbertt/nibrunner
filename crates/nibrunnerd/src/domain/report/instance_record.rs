@@ -1,7 +1,7 @@
 use protocol::{
     AccessPolicy, AppHostname, AppId, DeploymentId, GuestPort, HealthCheck, HostPort, HttpPort,
-    InstanceResources, InstanceState, Ipv4Address, PendingReason, PortName, ReportedRestart, RestartPolicy,
-    Sha256Digest, StateMessage, Timestamp, VolumeId, DEFAULT_RESTART_POLICY,
+    InstanceResources, InstanceState, Ipv4Address, PendingReason, PortName, ReportedActivationRefusal,
+    ReportedRestart, RestartPolicy, Sha256Digest, StateMessage, Timestamp, VolumeId, DEFAULT_RESTART_POLICY,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,8 @@ pub struct InstanceRecord {
     pub state: InstanceState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reason: Option<PendingReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activation_refusal: Option<ReportedActivationRefusal>,
     pub health: HealthTracker,
     pub health_check: HealthCheck,
     pub resources: InstanceResources,
@@ -122,6 +124,7 @@ impl InstanceRecord {
             layer_digests: fields.layer_digests,
             state,
             pending_reason: None,
+            last_activation_refusal: None,
             health,
             health_check: fields.health_check,
             resources: fields.resources,
@@ -145,6 +148,7 @@ impl InstanceRecord {
     pub fn adopt(&mut self, fields: RecordFields) {
         if self.deployment_id != fields.deployment_id {
             self.pending_reason = None;
+            self.last_activation_refusal = None;
             self.last_start_failure = None;
             self.kvm_entry_retries = 0;
             self.validated_at = None;
@@ -258,6 +262,25 @@ mod tests {
     }
 
     #[test]
+    fn activation_refusal_survives_reload_until_the_deployment_changes() {
+        let refusal = ReportedActivationRefusal {
+            reason: protocol::ActivationRefusalReason::GroupQueueFull,
+            at: Timestamp::from_epoch_ms(REDEPLOYED_AT_MS),
+        };
+        let record = instance_record(|record| record.last_activation_refusal = Some(refusal.clone()));
+        let written = serde_json::to_string(&record).unwrap();
+        let mut reloaded: InstanceRecord = serde_json::from_str(&written).unwrap();
+        reloaded.adopt(record_fields());
+        assert_eq!(reloaded.last_activation_refusal, Some(refusal.clone()));
+        assert_eq!(
+            crate::domain::report::build_report::to_reported_instance(&reloaded).last_activation_refusal,
+            Some(refusal)
+        );
+        reloaded.adopt(redeployed());
+        assert_eq!(reloaded.last_activation_refusal, None);
+    }
+
+    #[test]
     fn capacity_deferral_survives_reload_until_the_deployment_changes() {
         let record = instance_record(|record| {
             record.state = InstanceState::Pending;
@@ -315,6 +338,7 @@ mod tests {
         let records = read_instance_records(Some(serde_json::Value::Array(vec![written])));
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].pending_reason, None);
+        assert_eq!(records[0].last_activation_refusal, None);
         assert_eq!(records[0].start_attempts, NO_START_ATTEMPTS);
         assert_eq!(records[0].restart_policy, DEFAULT_RESTART_POLICY);
         assert_eq!(records[0].validated_at, None);

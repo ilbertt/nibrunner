@@ -3,11 +3,12 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use protocol::{AppId, DesiredInstance, DesiredInstanceState, InstanceState};
+use protocol::{ActivationRefusalReason, AppId, DesiredInstance, DesiredInstanceState, InstanceState};
 use tokio::sync::broadcast;
 use tracing::instrument::WithSubscriber;
 
 use crate::domain::activation::waiting::{self, Ticket};
+use crate::domain::activation::{grouped_deployment, record_activation_refusal};
 use crate::domain::health::is_within_grace_period;
 use crate::domain::health::probe::probe_instance;
 use crate::domain::metrics::start_capacity::Caller;
@@ -433,6 +434,21 @@ impl Drop for InFlightWake {
     }
 }
 
+fn activation_refusal_reason(refusal: &WakeRefusal) -> Option<ActivationRefusalReason> {
+    match refusal {
+        WakeRefusal::NoRoom { .. } => Some(ActivationRefusalReason::HostMemory),
+        WakeRefusal::Failed {
+            kind: WakeFailure::GroupQueueFull,
+            ..
+        } => Some(ActivationRefusalReason::GroupQueueFull),
+        WakeRefusal::Failed {
+            kind: WakeFailure::GroupTimeout,
+            ..
+        } => Some(ActivationRefusalReason::GroupTimeout),
+        WakeRefusal::Failed { .. } => None,
+    }
+}
+
 #[async_trait::async_trait]
 impl Waker for AppWaker {
     async fn wake(&self, app_id: &AppId) -> Outcome {
@@ -463,10 +479,29 @@ impl Waker for AppWaker {
                     let waker = self.clone();
                     tokio::spawn(
                         async move {
+                            let deployment = waker
+                                .host
+                                .cache
+                                .lock()
+                                .await
+                                .latest()
+                                .and_then(|desired| grouped_deployment(desired, &wake.app_id))
+                                .cloned();
                             let outcome = waker.boot(&wake).await;
                             if let Some(shared) = wake.remove() {
                                 if let Err(refusal) = &outcome {
                                     waker.host.metrics.sleep_wake.wake_refused(refusal);
+                                    if let (Some(deployment), Some(reason)) =
+                                        (deployment, activation_refusal_reason(refusal))
+                                    {
+                                        record_activation_refusal(
+                                            &waker.host,
+                                            &wake.app_id,
+                                            &deployment,
+                                            reason,
+                                        )
+                                        .await;
+                                    }
                                 }
                                 let _ = shared.sender.send(outcome);
                             }

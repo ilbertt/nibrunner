@@ -186,11 +186,15 @@ impl HostState {
 
     pub async fn put_record(&self, mut record: InstanceRecord) {
         record.clear_inactive_pending_reason();
-        self.snapshot
-            .write()
-            .await
-            .records
-            .insert(record.app_id.clone(), record);
+        let mut snapshot = self.snapshot.write().await;
+        if let Some(previous) = snapshot.records.get(&record.app_id).filter(|previous| {
+            previous.deployment_id == record.deployment_id && previous.last_activation_refusal.is_some()
+        }) {
+            record
+                .last_activation_refusal
+                .clone_from(&previous.last_activation_refusal);
+        }
+        snapshot.records.insert(record.app_id.clone(), record);
     }
 
     pub async fn update_record(&self, app_id: &AppId, change: impl FnOnce(&mut InstanceRecord)) {

@@ -2,9 +2,61 @@ pub(crate) mod eviction;
 pub(crate) mod groups;
 pub(crate) mod waiting;
 
-use protocol::{ActivationPolicy, InstanceState, SleepPolicy};
+use protocol::{
+    ActivationPolicy, ActivationRefusalReason, AppId, DeploymentId, HostDesiredState, InstanceState,
+    ReportedActivationRefusal, SleepPolicy,
+};
 
 use crate::domain::report::InstanceRecord;
+use crate::host::Host;
+
+pub(crate) fn grouped_deployment<'a>(
+    desired: &'a HostDesiredState,
+    app_id: &AppId,
+) -> Option<&'a DeploymentId> {
+    desired
+        .instances
+        .iter()
+        .find(|instance| instance.app_id == *app_id && instance.activation_group.is_some())
+        .map(|instance| &instance.deployment_id)
+}
+
+pub(crate) async fn record_activation_refusal(
+    host: &Host,
+    app_id: &AppId,
+    deployment_id: &DeploymentId,
+    reason: ActivationRefusalReason,
+) {
+    let cache = host.cache.lock().await;
+    if cache
+        .latest()
+        .and_then(|desired| grouped_deployment(desired, app_id))
+        != Some(deployment_id)
+    {
+        return;
+    }
+    let updated = host
+        .state
+        .modify(|snapshot| {
+            let Some(record) = snapshot
+                .records
+                .get_mut(app_id)
+                .filter(|record| record.deployment_id == *deployment_id)
+            else {
+                return false;
+            };
+            record.last_activation_refusal = Some(ReportedActivationRefusal {
+                reason,
+                at: crate::clock::now_timestamp(),
+            });
+            true
+        })
+        .await;
+    drop(cache);
+    if updated {
+        host.state.signal_refresh();
+    }
+}
 
 /// The only state with a running microVM to put down. Everything else is either on its way
 /// somewhere already or has nothing to suspend.
@@ -91,8 +143,79 @@ pub fn should_sleep(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::instance_record;
+    use crate::test_support::{desired_instance, desired_state, instance_record, test_host};
     use protocol::{IdleTimeoutMs, MaxLifetimeMs, INSTANCE_STATES};
+
+    #[tokio::test]
+    async fn a_refusal_only_updates_the_deployment_that_is_both_desired_and_recorded() {
+        let host = test_host().await;
+        let mut wanted = desired_instance(|instance| {
+            instance.activation_group = Some(protocol::ActivationGroupId::parse("group").unwrap());
+        });
+        let original = instance_record(|_| {});
+        host.state.put_record(original.clone()).await;
+        host.cache
+            .lock()
+            .await
+            .accept(desired_state(|desired| desired.instances = vec![wanted.clone()]));
+        record_activation_refusal(
+            &host,
+            &wanted.app_id,
+            &wanted.deployment_id,
+            ActivationRefusalReason::GroupQueueFull,
+        )
+        .await;
+        let refused = host.state.record(&wanted.app_id).await.unwrap();
+        assert_eq!(
+            refused.last_activation_refusal.as_ref().unwrap().reason,
+            ActivationRefusalReason::GroupQueueFull
+        );
+
+        host.state.put_record(original).await;
+        assert_eq!(host.state.record(&wanted.app_id).await.unwrap(), refused);
+
+        let previous = wanted.deployment_id.clone();
+        wanted.deployment_id = DeploymentId::parse("replacement").unwrap();
+        host.cache
+            .lock()
+            .await
+            .accept(desired_state(|desired| desired.instances = vec![wanted.clone()]));
+        record_activation_refusal(
+            &host,
+            &wanted.app_id,
+            &previous,
+            ActivationRefusalReason::HostMemory,
+        )
+        .await;
+        record_activation_refusal(
+            &host,
+            &wanted.app_id,
+            &wanted.deployment_id,
+            ActivationRefusalReason::HostMemory,
+        )
+        .await;
+        assert_eq!(host.state.record(&wanted.app_id).await.unwrap(), refused);
+
+        host.state
+            .put_record(instance_record(|record| {
+                record.deployment_id = wanted.deployment_id.clone()
+            }))
+            .await;
+        record_activation_refusal(
+            &host,
+            &wanted.app_id,
+            &previous,
+            ActivationRefusalReason::GroupTimeout,
+        )
+        .await;
+        assert!(host
+            .state
+            .record(&wanted.app_id)
+            .await
+            .unwrap()
+            .last_activation_refusal
+            .is_none());
+    }
 
     const NOW_MS: i64 = 10_000_000;
     const TIMEOUT_MS: u64 = 900_000;

@@ -175,6 +175,7 @@ pub(super) async fn reset_for_volume_recovery(host: &Host, desired: &DesiredInst
             let mut pending = InstanceRecord::new(fields, InstanceState::Pending, initial_tracker());
             if record.deployment_id == pending.deployment_id {
                 pending.validated_at = record.validated_at.take();
+                pending.last_activation_refusal = record.last_activation_refusal.take();
             }
             *record = pending;
         })
@@ -372,11 +373,15 @@ pub async fn hold_instance(host: &Host, desired: &DesiredInstance) {
                 InstanceState::Stopped,
                 initial_tracker(),
             );
-            held.validated_at = snapshot
+            if let Some(previous) = snapshot
                 .records
                 .get(&desired.app_id)
                 .filter(|previous| previous.deployment_id == held.deployment_id)
-                .and_then(|previous| previous.validated_at.clone());
+            {
+                held.validated_at.clone_from(&previous.validated_at);
+                held.last_activation_refusal
+                    .clone_from(&previous.last_activation_refusal);
+            }
             snapshot.records.insert(desired.app_id.clone(), held);
         })
         .await;
