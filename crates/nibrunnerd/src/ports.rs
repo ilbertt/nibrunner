@@ -307,6 +307,7 @@ pub enum WakeFailure {
     /// sound to put the guest on.
     VolumeUnusable,
     StartBusy,
+    ActivationGroupFull,
     WouldNotStart,
     NeverAnswered,
     Abandoned,
@@ -321,6 +322,7 @@ impl WakeFailure {
             WakeFailure::NotIsolated => "not_isolated",
             WakeFailure::VolumeUnusable => "volume_unusable",
             WakeFailure::StartBusy => "start_busy",
+            WakeFailure::ActivationGroupFull => "activation_group_full",
             WakeFailure::WouldNotStart => "would_not_start",
             WakeFailure::NeverAnswered => "never_answered",
             WakeFailure::Abandoned => "abandoned",

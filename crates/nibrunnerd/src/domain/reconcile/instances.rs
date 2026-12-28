@@ -7,7 +7,7 @@ use protocol::{
 
 use crate::adapters::vm::{VmExit, VmStatus};
 use crate::clock::{now_ms, now_timestamp};
-use crate::domain::activation::SleepReason;
+use crate::domain::activation::{groups, SleepReason};
 use crate::domain::backoff::{is_ready_to_retry, next_attempt_window, BackoffPolicy, NO_START_ATTEMPTS};
 use crate::domain::health::{
     apply_probe, asks_the_port, describe_instance_failure, describe_unhealthy_instance,
@@ -471,11 +471,17 @@ pub async fn start_instance(host: &Host, desired: &DesiredInstance) {
     } else {
         BootReason::AppStart
     };
+    let _starting = match groups::reserve(host, desired).await {
+        Ok(start) => start,
+        Err(error) => {
+            tracing::debug!(app_id = %desired.app_id, %error, "guest start deferred");
+            return;
+        }
+    };
     boot_instance(host, desired, reason).await;
 }
 
 async fn boot_instance(host: &Host, desired: &DesiredInstance, reason: BootReason) -> BootOutcome {
-    let _starting = host.state.guest_start(&desired.app_id);
     let now = now_ms();
     let existing = host.state.record(&desired.app_id).await;
     let recovery_window = existing
@@ -715,7 +721,16 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
     if status.active {
         return Ok(WakeOutcome::AlreadyRunning);
     }
-    let _starting = host.state.guest_start(&desired.app_id);
+    let _starting = groups::reserve(host, desired)
+        .await
+        .map_err(|error| WakeRefusal::Failed {
+            kind: if error == groups::Denial::Full {
+                WakeFailure::ActivationGroupFull
+            } else {
+                WakeFailure::WouldNotStart
+            },
+            reason: error.to_string(),
+        })?;
 
     // The snapshot carries the guest's page cache, so a guest restored onto a device that no
     // longer answers serves reads from memory and only finds out when it writes. The device is

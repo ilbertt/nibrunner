@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use protocol::{AccessPolicy, AppId, DesiredInstance, HostDesiredState, Sha256Digest};
@@ -78,6 +80,7 @@ pub struct Changes {
 #[derive(Debug)]
 pub struct DesiredStateCache {
     latest: Option<HostDesiredState>,
+    activation_gates: BTreeMap<protocol::ActivationGroupId, Arc<tokio::sync::Mutex<()>>>,
     changed: tokio::sync::watch::Sender<u64>,
 }
 
@@ -85,12 +88,20 @@ impl Default for DesiredStateCache {
     fn default() -> Self {
         Self {
             latest: None,
+            activation_gates: BTreeMap::new(),
             changed: tokio::sync::watch::channel(0).0,
         }
     }
 }
 
 impl DesiredStateCache {
+    pub(crate) fn activation_gate(
+        &mut self,
+        id: &protocol::ActivationGroupId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.activation_gates.entry(id.clone()).or_default().clone()
+    }
+
     pub fn watch(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changed.subscribe()
     }
@@ -138,6 +149,7 @@ impl DesiredStateCache {
             .is_some_and(|held| asks_the_same(held, &state));
         self.latest = Some(state);
         if moved {
+            self.activation_gates.clear();
             self.changed.send_modify(|revision| *revision += 1);
         }
         moved
