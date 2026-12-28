@@ -1,3 +1,4 @@
+pub(crate) mod eviction;
 pub(crate) mod groups;
 
 use protocol::{ActivationPolicy, InstanceState, SleepPolicy};
@@ -24,6 +25,7 @@ pub const MAX_ACTIVITY_AGE_MS: i64 = 15_000;
 pub enum SleepReason {
     Quiet,
     LivedLongEnough,
+    GroupPressure,
 }
 
 impl SleepReason {
@@ -31,6 +33,7 @@ impl SleepReason {
         match self {
             SleepReason::Quiet => "idle",
             SleepReason::LivedLongEnough => "max-lifetime",
+            SleepReason::GroupPressure => "group-pressure",
         }
     }
 }
