@@ -17,7 +17,7 @@ impl Exchanges {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn holds(&self, wanted: &DesiredInstance) -> bool {
+    pub(crate) fn holds(&self, wanted: &DesiredInstance) -> bool {
         wanted
             .activation_group
             .as_ref()

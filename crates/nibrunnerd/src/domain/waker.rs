@@ -126,6 +126,8 @@ impl AppWaker {
         let started = Instant::now();
         let mut ticket: Option<Ticket> = None;
         let mut deadline = None;
+        let mut successor = None;
+        let mut exchanged = false;
         loop {
             let transition = wake
                 .while_waited(async {
@@ -196,24 +198,26 @@ impl AppWaker {
                 drop(transition);
                 return wake.while_waited(self.hold(app_id, &wanted)).await;
             }
-            if let Some(refusal) = self.refusal_for_room(app_id, &wanted.config.resources).await {
-                if let WakeRefusal::NoRoom { shortfall_mib } = &refusal {
-                    let message = format!(
-                        "{app_id} could not be woken: its host is {shortfall_mib} MiB short of the memory it needs"
-                    );
-                    self.host
-                        .state
-                        .update_record(app_id, |record| {
-                            record.message = Some(protocol::StateMessage::new(message));
-                        })
-                        .await;
+            if wanted.activation_group.is_none() {
+                if let Some(refusal) = self.refusal_for_room(app_id, &wanted.config.resources).await {
+                    if let WakeRefusal::NoRoom { shortfall_mib } = &refusal {
+                        let message = format!(
+                            "{app_id} could not be woken: its host is {shortfall_mib} MiB short of the memory it needs"
+                        );
+                        self.host
+                            .state
+                            .update_record(app_id, |record| {
+                                record.message = Some(protocol::StateMessage::new(message));
+                            })
+                            .await;
+                    }
+                    return Err(refusal);
                 }
-                return Err(refusal);
             }
-
             wake.begin_restore()?;
             let result = crate::domain::reconcile::instances::resume_instance(&self.host, &wanted).await;
             wake.finish_restore();
+            drop(successor.take());
             drop(transition);
             match result {
                 Err(
@@ -227,14 +231,60 @@ impl AppWaker {
                     else {
                         return Err(refusal);
                     };
-                    if let Some(held) = ticket.as_mut() {
-                        wake.while_waited(held.changed(&mut changed)).await?;
-                    } else {
+                    if exchanged {
+                        return Err(waiting::expired());
+                    }
+                    if ticket.is_none() && settings.wait_timeout_ms > 0 {
                         let until =
                             tokio::time::Instant::now() + Duration::from_millis(settings.wait_timeout_ms);
                         ticket = Some(self.host.state.waiting.join(group, &wanted, settings, until)?);
                         deadline = Some(until);
                         // Recheck after subscribing so a release during the first attempt cannot be lost.
+                        continue;
+                    }
+                    use crate::domain::reconcile::idle::pressure::{self, Decision};
+                    let decision = wake
+                        .while_waited(async {
+                            let planning = pressure::for_request(&self.host, &wanted);
+                            if let Some(until) = deadline {
+                                tokio::time::timeout_at(until, planning)
+                                    .await
+                                    .map_err(|_| waiting::expired())
+                            } else {
+                                Ok(planning.await)
+                            }
+                        })
+                        .await?;
+                    match decision {
+                        Decision::Available => continue,
+                        Decision::Short(shortfall_mib) => return Err(WakeRefusal::NoRoom { shortfall_mib }),
+                        Decision::Blocked(changes) => {
+                            let Some(held) = ticket.as_mut() else {
+                                return Err(waiting::expired());
+                            };
+                            wake.while_waited(async {
+                                tokio::select! {
+                                    biased;
+                                    outcome = held.changed(&mut changed) => outcome,
+                                    () = changes.wait(&self.host) => Ok(()),
+                                }
+                            })
+                            .await?;
+                        }
+                        Decision::Suspend(guest) => {
+                            if deadline.is_some_and(|until| tokio::time::Instant::now() >= until) {
+                                return Err(waiting::expired());
+                            }
+                            wake.begin_restore()?;
+                            successor = guest.transfer(app_id).await;
+                            wake.finish_restore();
+                            if successor.is_some() {
+                                exchanged = true;
+                                deadline = None;
+                            } else if ticket.is_none() {
+                                return Err(waiting::expired());
+                            }
+                        }
                     }
                 }
                 outcome => {

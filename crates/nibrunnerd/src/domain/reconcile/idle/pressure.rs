@@ -86,16 +86,17 @@ impl Pool {
         }
         let activated_at_ms = record.started_at.as_ref()?.epoch_ms();
         let ready_at_ms = record.health.ready_at.as_ref()?.epoch_ms();
-        let last_used_at_ms = traffic
-            .last_completed_at_ms
-            .filter(|at| *at >= activated_at_ms)
-            .or_else(|| {
-                snapshot
-                    .last_active_at_ms
-                    .get(app)
-                    .copied()
-                    .filter(|at| *at >= activated_at_ms)
-            });
+        let sampled = snapshot
+            .last_active_at_ms
+            .get(app)
+            .copied()
+            .filter(|at| *at >= activated_at_ms);
+        let completed = traffic.last_completed_at_ms.filter(|at| *at >= activated_at_ms);
+        // Keep sub-sample HTTP ordering, but respect newer explicit use by cron or a private connection.
+        let last_used_at_ms = match completed {
+            Some(at) if sampled <= snapshot.last_measured_at_ms.get(app).copied() => Some(at),
+            _ => completed.max(sampled),
+        };
         let retry_at_ms = snapshot.failed_sleeps.get(app).and_then(|failed| {
             failed
                 .last_attempt_at_ms
@@ -110,43 +111,99 @@ impl Pool {
         })
     }
 
-    async fn reclaim(&self, host: &Host) -> bool {
-        let Some(mut live) = self.candidates(host, None).await else {
-            return false;
+    async fn prepare<'a>(
+        &self,
+        host: &'a Host,
+        incoming: Option<&protocol::DesiredInstance>,
+    ) -> Decision<'a> {
+        let mut changes = Changes::default();
+        let target = incoming.map(|i| &i.app_id);
+        let Some(occupied) = self.occupancy(host).await else {
+            return Decision::Blocked(changes);
         };
+        if !occupied.needs_place(&self.policy, target) {
+            if occupied.occupied.len() < self.policy.max_active.get() as usize
+                || target.is_some_and(|app| occupied.occupied.contains(app))
+            {
+                return Decision::Available;
+            }
+            return Decision::Blocked(changes);
+        }
+        let mut live = occupied.dynamic;
         if host.refresh_http_metrics().await.is_err() {
-            return false;
+            return Decision::Blocked(changes);
         }
         let mut snapshot = host.state.snapshot().await;
+        if let Some(wanted) = incoming {
+            let mut least_shortfall = None;
+            let deficit = memory_deficit(host, &snapshot, wanted, None);
+            live.retain(|app| {
+                let released = snapshot
+                    .records
+                    .get(app)
+                    .map_or(0, |r| u64::from(r.resources.memory_mib));
+                let shortfall = deficit.saturating_sub(released);
+                if shortfall > 0 {
+                    least_shortfall = Some(least_shortfall.map_or(shortfall, |old: u64| old.min(shortfall)));
+                    false
+                } else {
+                    true
+                }
+            });
+            if live.is_empty() {
+                if let Some(shortfall) = least_shortfall {
+                    return Decision::Short(shortfall);
+                }
+            }
+        }
         loop {
-            let candidates = live.iter().filter_map(|app| self.candidate(host, &snapshot, app));
+            let candidates = live.iter().filter_map(|app| {
+                if host.metrics.proxy.open_requests_for(app) != 0 {
+                    changes.busy.insert(app.clone());
+                }
+                self.candidate(host, &snapshot, app)
+            });
             let selection = eviction::select(&self.policy, candidates, crate::clock::now_ms());
-            let Some(app) = selection.victim else { return false };
+            changes.include(selection.next_eligible_at_ms);
+            let Some(app) = selection.victim else {
+                return Decision::Blocked(changes);
+            };
             live.remove(&app);
-            let _transition = host.state.transition(&app).await;
+            let transition = if incoming.is_some() {
+                use futures::FutureExt;
+                let Some(guard) = host.state.transition(&app).now_or_never() else {
+                    continue;
+                };
+                guard
+            } else {
+                host.state.transition(&app).await
+            };
             if host.state.has_guest_activity(&app)
                 || !matches!(host.cron_execution.busy(&app).await, Ok(false))
             {
                 continue;
             }
             let Some(http) = hold_http(host, &app).await else {
+                if host.refresh_http_metrics().await.is_ok()
+                    && host.metrics.proxy.open_requests_for(&app) != 0
+                {
+                    changes.busy.insert(app);
+                }
                 continue;
             };
-            let Some(current) = self.candidates(host, None).await else {
-                return false;
+            let Some(current) = self.candidates(host, target).await else {
+                return Decision::Blocked(changes);
             };
             if !current.contains(&app) {
                 continue;
             }
             if host.refresh_http_metrics().await.is_err() {
-                return false;
+                return Decision::Blocked(changes);
             }
             snapshot = host.state.snapshot().await;
             let Some(mut candidate) = self.candidate(host, &snapshot, &app) else {
                 continue;
             };
-            // A request can finish after selection and before the worker grants the lease.
-            // That can change the ranking even when the minimum idle time is zero.
             candidate.last_used_at_ms = candidate.last_used_at_ms.max(http.last_completed_request_ms());
             let peers = live
                 .intersection(&current)
@@ -156,19 +213,154 @@ impl Pool {
                 std::iter::once(candidate).chain(peers),
                 crate::clock::now_ms(),
             );
+            changes.include(ranked.next_eligible_at_ms);
             if ranked.victim.as_ref() != Some(&app) {
                 continue;
             }
-            let Some(_exchange) = Exchange::claim(host, &self.policy.id, &app, &self.changed).await else {
-                return false;
-            };
-            let outcome = suspend_instance(host, &app, SleepReason::GroupPressure).await;
-            note_attempt(host, &app, outcome).await;
-            if outcome == Some(SleepOutcome::Slept) {
-                return true;
+            if let Some(wanted) = incoming {
+                if !host.state.waiting.may_start(wanted) {
+                    return Decision::Blocked(changes);
+                }
+                if memory_deficit(host, &snapshot, wanted, Some(&app)) > 0 {
+                    continue;
+                }
             }
+            let Some(exchange) = Exchange::claim(host, &self.policy.id, &app, &self.changed).await else {
+                return Decision::Blocked(changes);
+            };
+            return Decision::Suspend(Prepared {
+                host,
+                app,
+                _transition: transition,
+                _http: http,
+                _exchange: exchange,
+            });
         }
     }
+}
+
+fn memory_deficit(
+    host: &Host,
+    snapshot: &HostSnapshot,
+    incoming: &protocol::DesiredInstance,
+    outgoing: Option<&AppId>,
+) -> u64 {
+    let others: Vec<_> = snapshot
+        .records
+        .values()
+        .filter(|r| Some(&r.app_id) != outgoing)
+        .cloned()
+        .collect();
+    crate::domain::report::capacity::memory_shortfall_for(
+        host.guest_memory_budget_mib(),
+        &others,
+        &incoming.app_id,
+        &incoming.config.resources,
+    )
+    .unwrap_or_default()
+}
+
+pub(crate) enum Decision<'a> {
+    Available,
+    Blocked(Changes),
+    Short(u64),
+    Suspend(Prepared<'a>),
+}
+
+#[derive(Default)]
+pub(crate) struct Changes {
+    busy: BTreeSet<AppId>,
+    next_at: Option<i64>,
+}
+
+impl Changes {
+    fn include(&mut self, next: Option<i64>) {
+        if let Some(at) = next {
+            self.next_at = Some(self.next_at.map_or(at, |old| old.min(at)));
+        }
+    }
+
+    pub(crate) async fn wait(&self, host: &Host) {
+        let eligible = async {
+            let Some(at) = self.next_at else {
+                return std::future::pending::<()>().await;
+            };
+            let remaining = at
+                .saturating_sub(crate::clock::now_ms())
+                .clamp(0, i64::from(u32::MAX));
+            tokio::time::sleep(std::time::Duration::from_millis(remaining as u64)).await;
+        };
+        let completions = async {
+            let mut requests = futures::stream::FuturesUnordered::new();
+            for app in &self.busy {
+                requests.push(async move {
+                    host.metrics.proxy.wait_until_idle(app).await;
+                    if let Some(proxy) = &host.http_proxy {
+                        proxy.wait_until_idle(app).await?;
+                    }
+                    Ok::<(), std::io::Error>(())
+                });
+            }
+            while let Some(result) = requests.next().await {
+                if result.is_ok() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            () = eligible => {},
+            () = completions => {},
+        }
+    }
+}
+
+pub(crate) struct Prepared<'a> {
+    host: &'a Host,
+    app: AppId,
+    _transition: tokio::sync::OwnedMutexGuard<()>,
+    _http: super::HttpSuspension<'a>,
+    _exchange: Exchange<'a>,
+}
+
+impl Prepared<'_> {
+    async fn suspend(&self) -> bool {
+        let outcome = suspend_instance(self.host, &self.app, SleepReason::GroupPressure).await;
+        note_attempt(self.host, &self.app, outcome).await;
+        outcome == Some(SleepOutcome::Slept)
+    }
+
+    pub(crate) async fn transfer(self, target: &AppId) -> Option<crate::state::GuestActivity> {
+        if !self.suspend().await {
+            return None;
+        }
+        // Register the successor before the exchange guard releases the group's place.
+        Some(self.host.state.guest_start(target))
+    }
+}
+
+pub(crate) async fn for_request<'a>(host: &'a Host, wanted: &protocol::DesiredInstance) -> Decision<'a> {
+    let blocked = || Decision::Blocked(Changes::default());
+    let Some(group) = &wanted.activation_group else {
+        return blocked();
+    };
+    if !host.state.waiting.may_start(wanted) || host.state.exchanges.holds(wanted) {
+        return blocked();
+    }
+    let pool = pools(&*host.cache.lock().await)
+        .into_iter()
+        .find(|p| p.policy.id == *group);
+    let Some(pool) = pool else { return blocked() };
+    if !pool
+        .members
+        .get(&wanted.app_id)
+        .is_some_and(|(deployment, state)| {
+            *deployment == wanted.deployment_id && *state == DesiredInstanceState::OnRequest
+        })
+    {
+        return blocked();
+    }
+    pool.prepare(host, Some(wanted)).await
 }
 
 fn pools(cache: &crate::desired::DesiredStateCache) -> Vec<Pool> {
@@ -211,8 +403,10 @@ pub(super) async fn reclaim_excess(host: &Host) {
     let pools = pools(&*host.cache.lock().await);
     futures::stream::iter(pools)
         .for_each_concurrent(SLEEP_CONCURRENCY, |pool| async move {
-            if pool.reclaim(host).await {
-                host.state.signal_refresh();
+            if let Decision::Suspend(guest) = pool.prepare(host, None).await {
+                if guest.suspend().await {
+                    host.state.signal_refresh();
+                }
             }
         })
         .await;
