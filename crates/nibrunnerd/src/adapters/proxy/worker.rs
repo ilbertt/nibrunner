@@ -8,6 +8,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use protocol::AppId;
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, Notify};
@@ -33,6 +34,11 @@ enum Listening {
     Waiting,
     Serving(std::net::TcpListener),
     Draining,
+}
+
+enum PendingControl {
+    Suspension { _lease: RouterSuspensionLease },
+    Idle(AppId),
 }
 
 struct Worker {
@@ -113,12 +119,12 @@ impl Worker {
     async fn answer(
         self: &Arc<Self>,
         stream: UnixStream,
-    ) -> io::Result<Option<(BufReader<UnixStream>, RouterSuspensionLease)>> {
+    ) -> io::Result<Option<(BufReader<UnixStream>, PendingControl)>> {
         let mut stream = BufReader::new(stream);
         let request = match wire::read::<Request>(&mut stream).await {
             Ok(request) => request,
             Err(_) => {
-                wire::write(stream.get_mut(), &Reply::Failed("invalid worker request".into())).await?;
+                wire::write(stream.get_mut(), &Reply::Failed(wire::INVALID_REQUEST.into())).await?;
                 return Ok(None);
             }
         };
@@ -170,7 +176,11 @@ impl Worker {
                     last_completed_request_ms: lease.last_completed_request_ms(),
                 };
                 wire::write(stream.get_mut(), &reply).await?;
-                return Ok(Some((stream, lease)));
+                return Ok(Some((stream, PendingControl::Suspension { _lease: lease })));
+            }
+            Request::WaitUntilIdle(app_id) => {
+                wire::write(stream.get_mut(), &Reply::Ready).await?;
+                return Ok(Some((stream, PendingControl::Idle(app_id))));
             }
             Request::Drain => {
                 let previous = std::mem::replace(&mut *self.listener.lock().await, Listening::Draining);
@@ -186,11 +196,29 @@ impl Worker {
     }
 }
 
-async fn hold_suspension(mut stream: BufReader<UnixStream>, _lease: RouterSuspensionLease) -> io::Result<()> {
+async fn wait_for_disconnect(stream: &mut BufReader<UnixStream>) -> io::Result<()> {
     if stream.read(&mut [0]).await? != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(())
+}
+
+async fn finish_control(
+    worker: &Worker,
+    mut stream: BufReader<UnixStream>,
+    pending: PendingControl,
+) -> io::Result<()> {
+    match pending {
+        PendingControl::Suspension { _lease } => wait_for_disconnect(&mut stream).await,
+        PendingControl::Idle(app_id) => {
+            tokio::select! {
+                disconnected = wait_for_disconnect(&mut stream) => disconnected,
+                () = worker.metrics.proxy.wait_until_idle(&app_id) => {
+                    wire::write(stream.get_mut(), &Reply::Ready).await
+                }
+            }
+        }
+    }
 }
 
 pub async fn serve(config: HostConfig, path: PathBuf) -> io::Result<()> {
@@ -245,9 +273,9 @@ pub async fn serve(config: HostConfig, path: PathBuf) -> io::Result<()> {
                 requests.spawn(async move {
                     let result = tokio::time::timeout(CONTROL_TIMEOUT, worker.answer(stream)).await;
                     match result {
-                        Ok(Ok(Some((stream, lease)))) => {
-                            if let Err(error) = hold_suspension(stream, lease).await {
-                                tracing::warn!(%error, "HTTP worker suspension control connection failed");
+                        Ok(Ok(Some((stream, pending)))) => {
+                            if let Err(error) = finish_control(&worker, stream, pending).await {
+                                tracing::warn!(%error, "HTTP worker long-lived control connection failed");
                             }
                         }
                         Ok(Ok(None)) => {},

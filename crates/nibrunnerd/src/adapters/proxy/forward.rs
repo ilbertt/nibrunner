@@ -23,9 +23,10 @@ use super::suspension::RequestActivity;
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
 pub(crate) struct ForwardedRequest {
-    _metrics: OpenRequest,
     _concurrency: Option<super::concurrency::Permit>,
     _activity: Option<RequestActivity>,
+    // Dropping the metric wakes idle waiters, which must see the admission guard released.
+    _metrics: OpenRequest,
 }
 
 impl ForwardedRequest {
@@ -35,9 +36,9 @@ impl ForwardedRequest {
         activity: Option<RequestActivity>,
     ) -> Self {
         Self {
-            _metrics: metrics,
             _concurrency: concurrency,
             _activity: activity,
+            _metrics: metrics,
         }
     }
 }
