@@ -1,5 +1,61 @@
 # Changelog
 
+## [2026.12.4] - 2026-12-28
+
+### Features
+
+- Enable activation groups on configured hosts (#469)
+- Rotate eligible guests on demand at the activation group limit (#467)
+- **proxy:** Notify the host when an app finishes serving requests (#460)
+- **metrics:** Measure activation queue depth and capacity wait time (#465)
+- **report:** Keep the latest activation refusal with its deployment (#464)
+- **report:** Show waiting activations and current capacity blockers (#458)
+- Queue distinct activations in FIFO order until capacity changes (#452)
+- **proxy:** Return retryable responses for full and expired activation queues (#451)
+- **config:** Bound activation group waits and queue lengths (#450)
+- Reclaim excess group capacity with guarded LRU and FIFO suspension (#448)
+- **proxy:** Retain the latest completed request time across workers (#447)
+- Track readiness separately for each guest activation (#446)
+- **report:** Expose group occupancy and distinguish disabled support (#444)
+- **protocol:** Describe activation group capabilities and scheduling state (#443)
+- Keep group-deferred deployments pending and routable (#439)
+- Reserve activation group capacity across boots and restores (#438)
+- **report:** Distinguish deployments waiting for activation group capacity (#435)
+- **proxy:** Hold suspension leases over worker control sockets (#434)
+- **proxy:** Reserve an idle app against new HTTP requests (#433)
+- **protocol:** Declare host-local activation groups and eviction constraints (#425)
+- **report:** Retain deployment readiness across guest restarts (#424)
+
+### Fixes
+
+- Protect capacity transfers against competing starts (#461)
+- Recover on-request guests after interrupted snapshot restores (#463)
+- Recheck eviction order when a request finishes during selection (#455)
+- **volumes:** Reserve activation capacity before waking a migration source (#441)
+- Recheck the current deployment and policy before sleeping a guest (#442)
+- Reserve HTTP routes across workers before idle snapshots (#436)
+- Retain guest ownership while process status is unavailable (#431)
+- **vm:** Distinguish unknown ownership from an absent guest (#430)
+- **protocol:** Reject ambiguous activation groups and impossible running limits (#429)
+- **vm:** Reap untracked guests when launch records cannot be saved (#428)
+- Finish guest restores after the requesting client disconnects (#427)
+- **vm:** Wait for confirmed process exit after a forced stop (#422)
+- Retain guest ownership when a stop fails (#421)
+- Serialize export checkpoint creation with guest suspension (#419)
+- Protect guest directory listings through wake and read (#418)
+
+### Performance
+
+- Notify only activation queues affected by a capacity change (#454)
+
+### Refactoring
+
+- Distinguish excess occupancy from incoming activation demand (#459)
+
+### Maintenance
+
+- **guest:** Wait for customer fixture routes before writing (#456)
+
 ## [2026.12.3] - 2026-12-22
 
 ### Features
