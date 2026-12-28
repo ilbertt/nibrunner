@@ -387,6 +387,20 @@ impl VmProcesses {
         Ok(record)
     }
 
+    pub(super) fn restore_process(&self, app_id: &AppId) -> Option<VmRecord> {
+        let record = self.checked_record(app_id).ok()??;
+        if record.host_boot_id != self.boot_id
+            || record.stop_requested
+            || record.exit().is_some()
+            || record.jail_root.is_none()
+        {
+            return None;
+        }
+        // Existing launch records predate recovery. Only a snapshot launch omits --config-file.
+        let command = std::fs::read(format!("/proc/{}/cmdline", record.pid)).ok()?;
+        is_snapshot_launch(&command).then_some(record)
+    }
+
     fn checked_record(&self, app_id: &AppId) -> Result<Option<VmRecord>, VmError> {
         let path = self.record_path(app_id);
         let Some(bytes) = read_bytes(&path).map_err(|error| VmError::Host(error.message()))? else {
@@ -422,6 +436,14 @@ impl VmProcesses {
             ))
         })
     }
+}
+
+fn is_snapshot_launch(command: &[u8]) -> bool {
+    let Some(command) = command.strip_suffix(&[0]) else {
+        return false;
+    };
+    let mut args = command.split(|byte| *byte == 0);
+    args.clone().any(|arg| arg == b"--api-sock") && !args.any(|arg| arg == b"--config-file")
 }
 
 fn log_tail(path: &Path) -> std::io::Result<String> {
@@ -491,6 +513,16 @@ async fn terminate(pid: i32, grace: Duration) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::test_support::app_id;
+
+    #[test]
+    fn a_cold_boot_or_unreadable_command_is_not_evidence_of_a_restore() {
+        assert!(is_snapshot_launch(b"firecracker\0--api-sock\0/api.sock\0"));
+        assert!(!is_snapshot_launch(
+            b"firecracker\0--api-sock\0/api.sock\0--config-file\0/firecracker.json\0"
+        ));
+        assert!(!is_snapshot_launch(b"firecracker\0--api-sock\0/api.sock"));
+        assert!(!is_snapshot_launch(b""));
+    }
 
     fn processes(directory: &Path) -> VmProcesses {
         VmProcesses {

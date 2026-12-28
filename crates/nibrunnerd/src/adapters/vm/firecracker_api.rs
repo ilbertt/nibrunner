@@ -62,12 +62,16 @@ impl FirecrackerApi {
         self
     }
 
-    async fn call<B: Serialize>(&self, method: Method, path: &str, body: &B) -> Result<(), VmError> {
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, VmError> {
         let unreachable = |reason: String| VmError::Unreachable {
             socket_path: self.socket_path.display().to_string(),
             reason,
         };
-        let rendered = serde_json::to_vec(body).map_err(|error| unreachable(error.to_string()))?;
         let stream = tokio::net::UnixStream::connect(&self.socket_path)
             .await
             .map_err(|error| unreachable(error.to_string()))?;
@@ -102,9 +106,9 @@ impl FirecrackerApi {
             .uri(path)
             .header("host", "localhost")
             .header("content-type", "application/json")
-            .body(Full::new(bytes::Bytes::from(rendered)))
+            .body(Full::new(bytes::Bytes::from(body)))
             .map_err(|error| unreachable(error.to_string()))?;
-        let response = tokio::time::timeout(CALL_TIMEOUT, sender.send_request(request))
+        tokio::time::timeout(CALL_TIMEOUT, sender.send_request(request))
             .await
             .map_err(|_| {
                 unreachable(format!(
@@ -112,7 +116,34 @@ impl FirecrackerApi {
                     CALL_TIMEOUT.as_secs()
                 ))
             })?
-            .map_err(|error| unreachable(error.to_string()))?;
+            .map_err(|error| unreachable(error.to_string()))
+    }
+
+    pub(super) async fn is_running(&self, id: &str) -> bool {
+        #[derive(serde::Deserialize)]
+        struct InstanceInfo {
+            id: String,
+            state: String,
+        }
+
+        let info = async {
+            let response = self.request(Method::GET, "/", Vec::new()).await.ok()?;
+            if response.status() != hyper::StatusCode::OK {
+                return None;
+            }
+            let body = http_body_util::Limited::new(response.into_body(), 4096)
+                .collect()
+                .await
+                .ok()?;
+            serde_json::from_slice::<InstanceInfo>(&body.to_bytes()).ok()
+        };
+        matches!(tokio::time::timeout(Duration::from_secs(1), info).await,
+            Ok(Some(vm)) if vm.id == id && vm.state == "Running")
+    }
+
+    async fn call<B: Serialize>(&self, method: Method, path: &str, body: &B) -> Result<(), VmError> {
+        let rendered = serde_json::to_vec(body).map_err(|error| VmError::Host(error.to_string()))?;
+        let response = self.request(method, path, rendered).await?;
         let status = response.status();
         if status == hyper::StatusCode::NO_CONTENT {
             return Ok(());
@@ -245,6 +276,21 @@ mod tests {
                 }
             });
             (socket_path, seen)
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_running_vm_with_the_expected_id_confirms_ownership() {
+        for (body, running) in [
+            (r#"{"id":"expected","state":"Running"}"#, true),
+            (r#"{"id":"expected","state":"Paused"}"#, false),
+            (r#"{"id":"other","state":"Running"}"#, false),
+            ("{}", false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (socket, seen) = FakeVmm::listening(directory.path(), hyper::StatusCode::OK, body).await;
+            assert_eq!(FirecrackerApi::at(socket).is_running("expected").await, running);
+            assert_eq!(seen.lock().unwrap()[0], ("GET".into(), "/".into(), String::new()));
         }
     }
 

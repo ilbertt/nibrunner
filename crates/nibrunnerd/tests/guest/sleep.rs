@@ -15,6 +15,42 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT_MS: u64 = 60_000;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn status_recovers_a_running_snapshot_when_the_restore_completion_was_lost() {
+    let Some(host) = crate::host().await else {
+        return;
+    };
+    let app = host.tenant(1).on_request(IDLE_TIMEOUT_MS);
+    host.deploy(std::slice::from_ref(&app)).await;
+    host.until_state(&app.app_id, InstanceState::Running).await;
+    host.until_routed(&app).await;
+    assert_eq!(host.get(&app, "/remember").await.unwrap().body, "1");
+    host.let_sleep(&app).await;
+
+    // Stop at the boundary between the VMM restoring the snapshot and the waker recording it.
+    let transition = host.host.state.transition(&app.app_id).await;
+    let sleeping = host.host.state.record(&app.app_id).await.unwrap();
+    assert!(sleeping.stop_requested);
+    host.host
+        .vms
+        .wake(nibrunnerd::ports::SuspendRequest {
+            app_id: app.app_id.clone(),
+            deployment_id: app.instance.deployment_id.clone(),
+            slot: host.host.slot_of(&app.app_id).await.unwrap(),
+        })
+        .await
+        .unwrap();
+    drop(transition);
+
+    host.until_state(&app.app_id, InstanceState::Running).await;
+    let recovered = host.host.state.record(&app.app_id).await.unwrap();
+    assert!(!recovered.stop_requested);
+    assert_ne!(recovered.started_at, sleeping.started_at);
+    assert_eq!(host.get(&app, "/remember").await.unwrap().body, "2");
+    host.let_sleep(&app).await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn requests_for_different_sleeping_apps_queue_behind_one_restore_slot() {
     let Some(host) =
         crate::host_with(|config| config.max_concurrent_vm_starts = std::num::NonZeroU16::new(1).unwrap())
