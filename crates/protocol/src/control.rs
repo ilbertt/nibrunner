@@ -546,8 +546,8 @@ pub struct HostDesiredState {
     pub instances: Vec<DesiredInstance>,
     pub checkpoints: Vec<DesiredCheckpoint>,
     pub exports: Vec<DesiredExport>,
-    /// Host-local activation groups. The daemon currently refuses nonempty lists while enforcement
-    /// is under development.
+    /// Host-local activation groups. A nonempty list requires the host to report
+    /// `capabilities.activationGroups.enabled` and support the selected policies and constraints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activation_groups: Vec<ActivationGroup>,
 }

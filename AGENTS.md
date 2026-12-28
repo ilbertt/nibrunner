@@ -83,6 +83,12 @@ Rust workspace (`crates/*`) with the docs site under `docs/`.
 - Cron runs may overlap. Editing a crontab reschedules future runs; stopping or replacing its
   deployment cancels and drains active runs before the guest stops. Registry notifications and
   the next due time drive scheduling, without polling or catching up missed runs.
+- Activation groups are host-local and declared explicitly in desired state. The optional
+  `[activation_groups]` section requires both `wait_timeout_ms` and `max_waiting_per_group`.
+  Count desired-running members, live VMs and in-flight starts once per app.
+  Only traffic-idle on-request members without raw ports are eligible for rotation, and
+  protected work must finish first. Accept ungrouped desired state before disabling groups
+  or downgrading.
 - Optional `[host_storage]` names a whole device, mount point and filesystem explicitly. Devices
   without filesystem signatures may be formatted, without force flags, even when bytes are nonzero.
   Existing matching filesystems are preserved. Mount and verify storage before creating host directories;

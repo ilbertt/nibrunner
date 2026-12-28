@@ -54,10 +54,88 @@ Without `sleepWhen`, an `on-request` instance sleeps after five minutes idle. An
 
 ## What wakes it
 
-Any inbound traffic: an HTTP request on one of its hostnames, or anything on a
-[raw port](/docs/guides/raw-ports). The connection is accepted and held, then forwarded once the
-app's [health check](/docs/guides/health-checks) passes. The client sees a slow first response,
-not a refused connection.
+Any inbound traffic can wake an app, including an HTTP request on one of its hostnames or
+traffic on a [raw port](/docs/guides/raw-ports). The host forwards the connection once the app
+passes its [health check](/docs/guides/health-checks).
+
+## Activation groups
+
+Each activation group sets [`maxActive`](/docs/reference/desired#activationgroup-maxActive)
+for its members on one host. To enable
+groups, add the optional [`[activation_groups]`](/docs/reference/config#hostconfig-activation_groups)
+section and run `nibrunnerd start`. Both settings are required.
+
+```toml
+[activation_groups]
+wait_timeout_ms = 10000
+max_waiting_per_group = 32
+```
+
+Send grouped desired state only after a fresh `reported.json` shows
+[`capabilities.activationGroups.enabled`](/docs/reference/reported#activationgroupcapability-enabled)
+set to `true` and lists the policy and constraints you intend to use.
+
+Declare a group in [`activationGroups`](/docs/reference/desired#hostdesiredstate-activationGroups)
+with an opaque ID unique in that document. Each member sets its
+[`activationGroup`](/docs/reference/desired#desiredinstance-activationGroup) to that ID.
+
+```json
+{
+  "activationGroups": [
+    {
+      "id": "batch",
+      "maxActive": 2,
+      "eviction": { "kind": "lru" },
+      "constraints": { "minIdleMs": 500, "minResidencyMs": 1000 }
+    }
+  ]
+}
+```
+
+| Member's `desiredState` | Capacity |
+| --- | --- |
+| `running` | Reserves a place even while starting. The group cannot evict it. |
+| `on-request` | Occupies a place while starting or active. Requires explicit or default `traffic-idle` sleep and no raw ports. |
+| `stopped` | Holds no place once stopped. |
+
+When a request needs a place, the group can suspend an idle member before its usual idle
+timeout. Open uploads and response streams, cron runs and protected filesystem work keep a
+member ineligible while the work is in progress.
+
+| `eviction.kind` | Eligible member selected |
+| --- | --- |
+| `lru` | The member with the oldest completed use. |
+| `fifo` | The member that became active first. |
+| `none` | Waits for ordinary sleep, stop or exit to free a place. |
+
+[`minIdleMs`](/docs/reference/desired#activationgroupconstraints-minIdleMs) is time since last use.
+[`minResidencyMs`](/docs/reference/desired#activationgroupconstraints-minResidencyMs) is time
+since becoming ready. Both default to zero.
+
+Capacity waits queue distinct apps in arrival order. Concurrent requests for the same
+deployment share a wake. [`wait_timeout_ms`](/docs/reference/config#activation_groups-wait_timeout_ms)
+bounds the wait for a place, with zero skipping the queue. A wait that expires or a full
+[`max_waiting_per_group`](/docs/reference/config#activation_groups-max_waiting_per_group) queue
+returns HTTP 503 with `Retry-After`.
+
+A first deployment blocked by its group remains `pending` with
+[`pendingReason`](/docs/reference/reported#reportedinstance-pendingReason) set to
+`activation-group-full`. Its hostname can accept a request while it waits for its first boot.
+[`validatedAt`](/docs/reference/reported#reportedinstance-validatedAt) appears after the deployment
+passes its health check.
+
+Change membership, limits, policies and constraints in desired state without restarting the
+apps. Raising a limit wakes waiters. Lowering it blocks new activations while the group is
+full. With `lru` or `fifo`, the host puts eligible members to sleep until the group fits.
+With `none`, it waits for capacity to free up naturally. The host rejects a revision with
+more `running` members than `maxActive`, including a limit reduction below that count.
+
+Before disabling groups or downgrading, remove `activationGroups` and every `activationGroup`
+from desired state. Confirm the new
+[`acceptedRevision`](/docs/reference/reported#hostreportedstate-acceptedRevision), then remove
+`[activation_groups]` from `config.toml` before starting the daemon. If the last accepted
+revision still declares groups, startup requires the section. Restore it and start the
+daemon to let it accept an ungrouped revision.
 
 ## Snapshot integrity
 

@@ -186,6 +186,9 @@ impl Host {
         let cursor = self.repositories.slots.cursor().await?;
         let accepted = self.repositories.accepted_document.read().await?;
         if let Some(document) = &accepted {
+            if !document.desired.activation_groups.is_empty() && self.config.activation_groups.is_none() {
+                return Err(crate::domain::store::StoreError::ActivationGroupsRequired);
+            }
             self.remember_host_id(document.desired.host_id.as_str()).await;
         }
 

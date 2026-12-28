@@ -58,6 +58,9 @@ does not fit is refused the same way, and its request gets a 503. The number of 
 is logged once per pass and counted in
 `nibrunner_start_refusals_total{reason="no_room"}`.
 
+Each [activation group](/docs/guides/sleep-and-wake#activation-groups) can set its own cap on
+active apps. The host still checks memory for every boot and wake.
+
 ## Changing it
 
 1. Edit `max_apps`.

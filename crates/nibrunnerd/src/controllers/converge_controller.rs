@@ -117,9 +117,7 @@ impl ConvergeController {
     }
 
     async fn supports_desired_state(&self, desired: &HostDesiredState) -> bool {
-        if !desired.activation_groups.is_empty()
-            && !(cfg!(feature = "testing") && self.host.config.activation_groups.is_some())
-        {
+        if !desired.activation_groups.is_empty() && self.host.config.activation_groups.is_none() {
             let reason = "this host cannot enforce activation groups";
             tracing::warn!(reason);
             self.note_refusal(reason.to_owned()).await;
@@ -285,11 +283,7 @@ mod tests {
         assert_eq!(restarted.accepted_document().await.unwrap().desired, next);
     }
 
-    #[tokio::test]
-    async fn unsupported_activation_groups_never_replace_the_last_accepted_document_or_start_on_replay() {
-        let host = test_host().await;
-        let previous = accepted_document(desired_state(|_| {}));
-        host.remember_accepted_document(&previous).await.unwrap();
+    fn grouped_state() -> HostDesiredState {
         let mut grouped = desired_state(|_| {});
         grouped.activation_groups.push(
             serde_json::from_value(serde_json::json!({
@@ -299,6 +293,44 @@ mod tests {
             }))
             .unwrap(),
         );
+        grouped
+    }
+
+    #[tokio::test]
+    async fn accepted_groups_require_an_enabled_host_on_restart() {
+        let pool = crate::domain::store::in_memory().await;
+        let mut host = test_host_with(crate::repositories::Repositories::sqlite(pool.clone())).await;
+        let config = crate::config::HostConfig::example().activation_groups;
+        Arc::get_mut(&mut host.host).unwrap().config.activation_groups = config;
+        let grouped = grouped_state();
+        write_desired_state(&host.config.desired_state_file, &grouped);
+        let mut reconciler = MockReconcileService::new();
+        reconciler.expect_reconcile().times(1).returning(|_, _| ());
+        assert!(controller(&host, reconciler).converge_once().await);
+        assert_eq!(host.cache.lock().await.latest(), Some(&grouped));
+
+        let mut restarted = test_host_with(crate::repositories::Repositories::sqlite(pool)).await;
+        assert!(matches!(
+            restarted.load().await,
+            Err(crate::domain::store::StoreError::ActivationGroupsRequired)
+        ));
+        Arc::get_mut(&mut restarted.host)
+            .unwrap()
+            .config
+            .activation_groups = config;
+        restarted.load().await.unwrap();
+        let mut reconciler = MockReconcileService::new();
+        reconciler.expect_reconcile().times(1).returning(|_, _| ());
+        assert!(controller(&restarted, reconciler).converge_accepted().await);
+        assert_eq!(restarted.cache.lock().await.latest(), Some(&grouped));
+    }
+
+    #[tokio::test]
+    async fn unsupported_activation_groups_never_replace_the_last_accepted_document_or_start_on_replay() {
+        let host = test_host().await;
+        let previous = accepted_document(desired_state(|_| {}));
+        host.remember_accepted_document(&previous).await.unwrap();
+        let grouped = grouped_state();
         write_desired_state(&host.config.desired_state_file, &grouped);
         let mut reconciler = MockReconcileService::new();
         reconciler.expect_reconcile().never();

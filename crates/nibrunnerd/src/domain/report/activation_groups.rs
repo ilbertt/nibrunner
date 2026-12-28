@@ -10,11 +10,11 @@ use protocol::{
 use crate::adapters::vm::VmStatus;
 use crate::host::Host;
 
-pub(super) fn capabilities() -> HostCapabilities {
+pub(super) fn capabilities(enabled: bool) -> HostCapabilities {
     HostCapabilities {
         activation_groups: Some(ActivationGroupCapability {
             version: NonZeroU32::MIN,
-            enabled: false,
+            enabled,
             scope: ActivationGroupScope::Host,
             policies: vec![
                 ActivationGroupPolicy::Lru,
