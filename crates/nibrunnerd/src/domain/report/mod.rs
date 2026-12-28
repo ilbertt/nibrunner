@@ -1,3 +1,4 @@
+mod activation_groups;
 pub mod build_report;
 pub mod capacity;
 pub mod instance_record;

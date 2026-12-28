@@ -9,6 +9,8 @@ use crate::domain::report::capacity::{
 };
 use crate::host::Host;
 
+use super::activation_groups;
+
 pub async fn host_id_of(host: &Host) -> HostId {
     host.known_host_id()
         .await
@@ -45,6 +47,8 @@ pub async fn build(host: &Host, versions: HostVersions) -> HostReportedState {
         accepted_revision: snapshot.accepted_revision.clone(),
         message: snapshot.desired_refusal.clone(),
     });
+    report.capabilities = Some(activation_groups::capabilities());
+    report.activation_groups = activation_groups::observe(host, report.accepted_digest.as_ref()).await;
     for instance in &mut report.instances {
         instance.compute = (instance.state != protocol::InstanceState::Idle)
             .then(|| snapshot.compute_usage.get(&instance.app_id).cloned())
@@ -274,6 +278,8 @@ mod tests {
             .expect("the report is there");
         assert_eq!(read_back, report);
         assert_eq!(read_back.state, HostState::Registering);
+        assert!(!read_back.capabilities.unwrap().activation_groups.unwrap().enabled);
+        assert!(read_back.activation_groups.is_empty());
     }
 
     #[tokio::test]
