@@ -57,17 +57,19 @@ async fn current(
     if !wanted || record.deployment_id != *deployment_id {
         return Err(GuestConnectionError::DeploymentChanged);
     }
+    let needs_wake = record.needs_wake();
     if !host.state.snapshot().await.isolated
         || !record.desired_running
         || (record.stop_requested && !record.is_idle())
-        || !matches!(
-            record.state,
-            InstanceState::Idle | InstanceState::Running | InstanceState::Starting | InstanceState::Unhealthy
-        )
+        || !(needs_wake
+            || matches!(
+                record.state,
+                InstanceState::Running | InstanceState::Starting | InstanceState::Unhealthy
+            ))
     {
         return Err(GuestConnectionError::Unavailable);
     }
-    Ok(record.is_idle())
+    Ok(needs_wake)
 }
 
 async fn dial(
@@ -77,14 +79,14 @@ async fn dial(
     port: u32,
     timing: &mut GuestSocketConnect<'_>,
 ) -> Result<GuestConnection, GuestConnectionError> {
-    let (activity, idle) = {
+    let (activity, needs_wake) = {
         let _transition = host.state.transition(app_id).await;
-        let idle = current(host, app_id, deployment_id).await?;
+        let needs_wake = current(host, app_id, deployment_id).await?;
         let activity = host.state.guest_activity(app_id);
         host.state.mark_active(app_id, crate::clock::now_ms()).await;
-        (activity, idle)
+        (activity, needs_wake)
     };
-    if idle {
+    if needs_wake {
         timing.begin(ConnectPhase::Wake);
         host.waker
             .wake(app_id)
@@ -114,7 +116,9 @@ async fn dial(
     timing.phase_succeeded();
     {
         let _transition = host.state.transition(app_id).await;
-        current(host, app_id, deployment_id).await?;
+        if current(host, app_id, deployment_id).await? {
+            return Err(GuestConnectionError::Unavailable);
+        }
     }
     Ok(GuestConnection {
         wire,
@@ -250,6 +254,26 @@ mod tests {
         drop(connection);
         assert!(!host.state.has_guest_activity(&app_id()));
         guest.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_guest_connection_requires_activation_deferral_to_wake() {
+        let (host, _directory, _listener) = fixture().await;
+        let id = app_id();
+        let deployment = deployment_id();
+        host.state
+            .update_record(&id, |record| record.state = InstanceState::Pending)
+            .await;
+        assert!(matches!(
+            current(host.arc(), &id, &deployment).await,
+            Err(GuestConnectionError::Unavailable)
+        ));
+        host.state
+            .update_record(&id, |record| {
+                record.pending_reason = Some(protocol::PendingReason::ActivationGroupFull);
+            })
+            .await;
+        assert!(current(host.arc(), &id, &deployment).await.unwrap());
     }
 
     #[tokio::test]

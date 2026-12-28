@@ -133,8 +133,7 @@ impl AppActivator {
         self.state.mark_active(&app_id, crate::clock::now_ms()).await;
 
         let started = std::time::Instant::now();
-        // An idle guest is asleep and has to be woken. Any other guest that reaches the activator
-        // is one the firewall stopped forwarding because it is no longer Running, yet it may well
+        // A guest the firewall stopped forwarding because it is no longer Running may well
         // still be serving its port — an app the health tracker moved to Unhealthy is the case that
         // brought this here. Health is report-only, so if such a guest already accepts a connection
         // the request is handed straight to it rather than waking it onto a health check it is
@@ -145,7 +144,9 @@ impl AppActivator {
         // to the pause, and a request handed to it then is paused with it, so it goes to the
         // waker, which waits for the snapshot and restores from it.
         let guest = SocketAddr::from((guest_ipv4.addr(), record.http_port.get()));
-        if record.is_idle() || self.state.is_snapshotting(&app_id).await || !accepts_a_connection(guest).await
+        if record.needs_wake()
+            || self.state.is_snapshotting(&app_id).await
+            || !accepts_a_connection(guest).await
         {
             if let Err(refusal) = self.waker.wake(&app_id).await {
                 match refusal {
@@ -243,7 +244,7 @@ mod tests {
     use super::*;
     use crate::state::HostState;
     use crate::test_support::{app_id, instance_record};
-    use protocol::{HttpPort, InstanceState, Ipv4Address};
+    use protocol::{HttpPort, InstanceState, Ipv4Address, PendingReason};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingWaker {
@@ -436,6 +437,26 @@ mod tests {
             Some("close")
         );
         assert_eq!(response.text().await.unwrap(), "served by the tenant\n");
+        assert_eq!(waker.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_to_a_capacity_deferred_deployment_enters_wake_before_forwarding() {
+        let state = HostState::shared();
+        guest(&state, InstanceState::Pending, "served by the tenant").await;
+        let waker = CountingWaker::allowing();
+        let activator = AppActivator::new(state.clone(), waker.clone(), Arc::default());
+        let host_port = serving(&activator, &app_id()).await;
+        assert_eq!(get(host_port).await.status(), 200);
+        assert_eq!(waker.count(), 0);
+
+        state
+            .update_record(&app_id(), |record| {
+                record.pending_reason = Some(PendingReason::ActivationGroupFull);
+            })
+            .await;
+
+        assert_eq!(get(host_port).await.status(), 200);
         assert_eq!(waker.count(), 1);
     }
 
