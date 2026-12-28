@@ -835,6 +835,18 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
             reason: error.to_string(),
         })?;
 
+    if desired.activation_group.is_some() {
+        let records = host.state.records().await;
+        if let Some(shortfall_mib) = crate::domain::report::capacity::memory_shortfall_for(
+            host.guest_memory_budget_mib(),
+            &records,
+            &desired.app_id,
+            &desired.config.resources,
+        ) {
+            return Err(WakeRefusal::NoRoom { shortfall_mib });
+        }
+    }
+
     // The snapshot carries the guest's page cache, so a guest restored onto a device that no
     // longer answers serves reads from memory and only finds out when it writes. The device is
     // made to answer first — re-attached if it does not — or the wake is refused.

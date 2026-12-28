@@ -450,6 +450,161 @@ mod tests {
         (host, listener)
     }
 
+    async fn rotating_host(
+        wait_ms: u64,
+        budget: u64,
+        refuse_sleep: bool,
+    ) -> (crate::test_support::TestHost, tokio::net::TcpListener) {
+        use crate::adapters::vm::VmStatus;
+        use crate::ports::{MockVmm, VmError};
+        use crate::test_support::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut host, listener) = saturated_host(wait_ms).await;
+        let mut d = host.cache.lock().await.latest().unwrap().clone();
+        d.activation_groups[0].eviction = protocol::ActivationGroupEviction::Lru {};
+        d.instances[1] = member("resident");
+        let resident = d.instances[1].app_id.clone();
+        let slot = host.slot_for(&resident).await.unwrap();
+        host.state
+            .put_record(instance_record(|r| {
+                r.app_id = resident.clone();
+                r.host_port = Some(slot.host_port);
+                r.guest_ipv4 = Some(slot.guest_ipv4);
+                r.state = protocol::InstanceState::Running;
+                r.on_request = true;
+                r.started_at = Some(protocol::Timestamp::from_epoch_ms(1));
+                r.health.ever_healthy = true;
+                r.health.ready_at = Some(protocol::Timestamp::from_epoch_ms(2));
+            }))
+            .await;
+        host.cache.lock().await.accept(d);
+        let live = Arc::new(AtomicBool::new(true));
+        let mut vms = MockVmm::new();
+        let current = live.clone();
+        vms.expect_statuses().returning(move |apps| {
+            apps.iter()
+                .map(|app| {
+                    (
+                        app.clone(),
+                        VmStatus {
+                            active: app == &resident && current.load(Ordering::SeqCst),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect()
+        });
+        let outgoing = live.clone();
+        vms.expect_sleep()
+            .times(usize::from(budget >= 256))
+            .returning(move |_| {
+                if refuse_sleep {
+                    return Err(VmError::SleepRefused {
+                        reason: "disk full".into(),
+                    });
+                }
+                assert!(outgoing.swap(false, Ordering::SeqCst));
+                Ok(())
+            });
+        vms.expect_wake()
+            .times(usize::from(budget >= 256 && !refuse_sleep))
+            .returning(move |_| {
+                assert!(!live.load(Ordering::SeqCst));
+                Ok(())
+            });
+        let inner = Arc::get_mut(&mut host.host).unwrap();
+        inner.guest_memory_mib = budget;
+        inner.vms = Arc::new(vms);
+        (host, listener)
+    }
+
+    #[tokio::test]
+    async fn zero_wait_still_exchanges_an_idle_resident_and_uses_its_released_memory() {
+        use crate::ports::Waker;
+        let (host, _listener) = rotating_host(0, 256, false).await;
+        let waker = crate::domain::waker::AppWaker::new(host.arc().clone());
+        let id = crate::test_support::app_id();
+        waker.wake(&id).await.unwrap();
+        assert_eq!(
+            host.state
+                .record(&AppId::parse("resident").unwrap())
+                .await
+                .unwrap()
+                .state,
+            protocol::InstanceState::Idle
+        );
+        assert!(!host.state.has_guest_start(&id));
+        assert!(host.state.waiting.lines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_exchange_or_insufficient_memory_never_starts_the_successor() {
+        use crate::ports::Waker;
+        for (budget, refuse) in [(255, false), (256, true)] {
+            let (host, _listener) = rotating_host(0, budget, refuse).await;
+            let waker = crate::domain::waker::AppWaker::new(host.arc().clone());
+            let id = crate::test_support::app_id();
+            let refusal = waker.wake(&id).await.unwrap_err();
+            if refuse {
+                assert_eq!(refusal, expired());
+            } else {
+                assert_eq!(refusal, WakeRefusal::NoRoom { shortfall_mib: 1 });
+            }
+            assert_eq!(
+                host.state
+                    .record(&AppId::parse("resident").unwrap())
+                    .await
+                    .unwrap()
+                    .state,
+                protocol::InstanceState::Running
+            );
+            assert!(!host.state.has_guest_start(&id));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_idle_deadline_can_release_a_waiter_without_another_capacity_change() {
+        use crate::ports::Waker;
+        const MIN_IDLE_MS: u64 = 150;
+        let (host, _listener) = rotating_host(5_000, 256, false).await;
+        let mut desired = host.cache.lock().await.latest().unwrap().clone();
+        desired.activation_groups[0].constraints.min_idle_ms = MIN_IDLE_MS;
+        host.cache.lock().await.accept(desired);
+        let waker = crate::domain::waker::AppWaker::new(host.arc().clone());
+        let started = crate::clock::now_ms();
+        host.state
+            .mark_active(&AppId::parse("resident").unwrap(), started)
+            .await;
+        let id = crate::test_support::app_id();
+        tokio::time::timeout(Duration::from_secs(3), waker.wake(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(crate::clock::now_ms() - started >= MIN_IDLE_MS as i64);
+    }
+
+    #[tokio::test]
+    async fn completion_of_an_http_request_rechecks_an_eligible_resident_without_a_tick() {
+        use crate::ports::Waker;
+        let (host, _listener) = rotating_host(10_000, 256, false).await;
+        let open = host.metrics.proxy.open(&AppId::parse("resident").unwrap());
+        let waker = crate::domain::waker::AppWaker::new(host.arc().clone());
+        let id = crate::test_support::app_id();
+        let mut wake = Box::pin(waker.wake(&id));
+        assert!(futures::poll!(&mut wake).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while host.state.waiting.lines().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            drop(host.state.transition(&id).await);
+            assert!(futures::poll!(&mut wake).is_pending());
+            drop(open);
+            wake.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn growing_a_group_releases_one_shared_wake_without_a_reconcile_tick() {
         use crate::ports::{VmCall, Waker};
