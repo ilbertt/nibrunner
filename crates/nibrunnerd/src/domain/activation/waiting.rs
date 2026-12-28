@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(test)]
 use std::time::Duration;
@@ -27,20 +27,27 @@ struct Entry {
     callers: usize,
 }
 
-type Lines = BTreeMap<ActivationGroupId, VecDeque<Entry>>;
-
-pub(crate) struct Waiters {
-    lines: Mutex<Lines>,
+struct Line {
+    entries: VecDeque<Entry>,
+    members: BTreeSet<AppId>,
     changed: watch::Sender<()>,
 }
 
-impl Default for Waiters {
+impl Default for Line {
     fn default() -> Self {
         Self {
-            lines: Mutex::default(),
+            entries: VecDeque::new(),
+            members: BTreeSet::new(),
             changed: watch::Sender::new(()),
         }
     }
+}
+
+type Lines = BTreeMap<ActivationGroupId, Line>;
+
+#[derive(Default)]
+pub(crate) struct Waiters {
+    lines: Mutex<Lines>,
 }
 
 impl Waiters {
@@ -48,9 +55,25 @@ impl Waiters {
         self.lines.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn notify(&self) {
-        if self.changed.receiver_count() > 0 {
-            self.changed.send_replace(());
+    pub(crate) fn notify(&self, app: &AppId) {
+        for line in self.lines().values() {
+            if line.members.contains(app) {
+                line.changed.send_replace(());
+            }
+        }
+    }
+
+    pub(crate) fn follow_members(&self, wanted: &DesiredInstance, peers: &[AppId]) {
+        let Some(id) = &wanted.activation_group else {
+            return;
+        };
+        let mut lines = self.lines();
+        if let Some(line) = lines.get_mut(id) {
+            line.members = peers
+                .iter()
+                .chain(std::iter::once(&wanted.app_id))
+                .cloned()
+                .collect();
         }
     }
 
@@ -62,7 +85,7 @@ impl Waiters {
             || self
                 .lines()
                 .get(id)
-                .and_then(|line| line.front())
+                .and_then(|line| line.entries.front())
                 .is_none_or(|head| head.request.matches(wanted))
     }
 
@@ -82,16 +105,16 @@ impl Waiters {
             app: wanted.app_id.clone(),
             deployment: wanted.deployment_id.clone(),
         };
-        if let Some(entry) = line.iter_mut().find(|entry| entry.request == request) {
+        if let Some(entry) = line.entries.iter_mut().find(|entry| entry.request == request) {
             entry.callers += 1;
         } else {
-            if line.len() >= settings.max_waiting_per_group.get() as usize {
+            if line.entries.len() >= settings.max_waiting_per_group.get() as usize {
                 return Err(WakeRefusal::Failed {
                     kind: WakeFailure::GroupQueueFull,
                     reason: "the activation group queue is full".into(),
                 });
             }
-            line.push_back(Entry {
+            line.entries.push_back(Entry {
                 request: request.clone(),
                 callers: 1,
             });
@@ -100,7 +123,7 @@ impl Waiters {
             group: group.clone(),
             request,
             waiters: self.clone(),
-            changes: self.changed.subscribe(),
+            changes: line.changed.subscribe(),
             deadline,
         })
     }
@@ -134,7 +157,7 @@ impl Ticket {
                 _ = desired.changed() => return Ok(()),
                 _ = self.changes.changed() => {
                     let lines = self.waiters.lines();
-                    if lines.get(&self.group).and_then(|line| line.front()).is_some_and(|head| head.request == self.request) {
+                    if lines.get(&self.group).and_then(|line| line.entries.front()).is_some_and(|head| head.request == self.request) {
                         return Ok(());
                     }
                 }
@@ -149,19 +172,22 @@ impl Drop for Ticket {
         let Some(line) = lines.get_mut(&self.group) else {
             return;
         };
-        let Some(index) = line.iter().position(|entry| entry.request == self.request) else {
+        let Some(index) = line
+            .entries
+            .iter()
+            .position(|entry| entry.request == self.request)
+        else {
             return;
         };
-        line[index].callers -= 1;
-        if line[index].callers != 0 {
+        line.entries[index].callers -= 1;
+        if line.entries[index].callers != 0 {
             return;
         }
-        line.remove(index);
-        if line.is_empty() {
+        line.entries.remove(index);
+        if line.entries.is_empty() {
             lines.remove(&self.group);
         } else if index == 0 {
-            drop(lines);
-            self.waiters.notify();
+            line.changed.send_replace(());
         }
     }
 }
@@ -204,7 +230,8 @@ mod tests {
         let (_tx, mut desired) = watch::channel(0);
         let mut ready = Box::pin(next.changed(&mut desired));
         drop(first);
-        waiters.notify();
+        waiters.follow_members(&a, &[]);
+        waiters.notify(&a.app_id);
         assert!(futures::poll!(&mut ready).is_pending());
         assert!(!waiters.may_start(&b));
         drop(second);
@@ -227,7 +254,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(10);
         let mut ticket = waiters.join(group, &a, settings, deadline).unwrap();
         let (_tx, mut desired) = watch::channel(0);
-        waiters.notify();
+        waiters.follow_members(&a, &[]);
+        waiters.notify(&a.app_id);
         ticket.changed(&mut desired).await.unwrap();
         assert_eq!(ticket.changed(&mut desired).await, Err(expired()));
         assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
@@ -236,6 +264,42 @@ mod tests {
             Some(expired())
         );
     }
+    #[tokio::test(start_paused = true)]
+    async fn capacity_changes_only_notify_the_group_that_owns_the_member() {
+        let waiters = Arc::new(Waiters::default());
+        let a = member("waiting");
+        let mut b = member("other");
+        b.activation_group = Some(ActivationGroupId::parse("two").unwrap());
+        let settings = ActivationGroupsConfig {
+            wait_timeout_ms: 100,
+            max_waiting_per_group: 1.try_into().unwrap(),
+        };
+        let join = |app: &DesiredInstance| {
+            waiters
+                .join(
+                    app.activation_group.as_ref().unwrap(),
+                    app,
+                    settings,
+                    Instant::now() + Duration::from_millis(100),
+                )
+                .unwrap()
+        };
+        let mut first = join(&a);
+        let second = join(&b);
+        let peer = AppId::parse("peer").unwrap();
+        waiters.follow_members(&a, std::slice::from_ref(&peer));
+        waiters.follow_members(&b, &[]);
+        waiters.notify(&peer);
+        assert!(first.changes.has_changed().unwrap());
+        assert!(!second.changes.has_changed().unwrap());
+        first.changes.borrow_and_update();
+        waiters.follow_members(&a, &[]);
+        waiters.follow_members(&b, std::slice::from_ref(&peer));
+        waiters.notify(&peer);
+        assert!(!first.changes.has_changed().unwrap());
+        assert!(second.changes.has_changed().unwrap());
+    }
+
     async fn saturated_host(limit_ms: u64) -> (crate::test_support::TestHost, tokio::net::TcpListener) {
         use crate::test_support::*;
         let mut host = test_host().await;

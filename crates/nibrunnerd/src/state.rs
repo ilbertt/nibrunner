@@ -96,7 +96,7 @@ impl Drop for GuestActivity {
             if *count == 0 {
                 operations.remove(&self.app_id);
                 drop(operations);
-                self.waiting.notify();
+                self.waiting.notify(&self.app_id);
             }
         }
     }
@@ -198,7 +198,7 @@ impl HostState {
 
     pub async fn drop_record(&self, app_id: &AppId) {
         self.snapshot.write().await.records.remove(app_id);
-        self.waiting.notify();
+        self.waiting.notify(app_id);
     }
 
     pub async fn mark_active(&self, app_id: &AppId, now_ms: i64) {
@@ -215,7 +215,7 @@ impl HostState {
             snapshot.snapshotting.insert(app_id.clone());
         } else {
             snapshot.snapshotting.remove(app_id);
-            self.waiting.notify();
+            self.waiting.notify(app_id);
         }
     }
 
