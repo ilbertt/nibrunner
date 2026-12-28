@@ -55,6 +55,30 @@ impl Waiters {
         self.lines.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn snapshot(&self, instances: &[DesiredInstance]) -> BTreeMap<ActivationGroupId, Vec<AppId>> {
+        let current: BTreeMap<_, _> = instances
+            .iter()
+            .filter(|wanted| wanted.desired_state == DesiredInstanceState::OnRequest)
+            .map(|wanted| (&wanted.app_id, wanted))
+            .collect();
+        self.lines()
+            .iter()
+            .filter_map(|(group, line)| {
+                let apps: Vec<_> = line
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        current.get(&entry.request.app).is_some_and(|wanted| {
+                            wanted.activation_group.as_ref() == Some(group) && entry.request.matches(wanted)
+                        })
+                    })
+                    .map(|entry| entry.request.app.clone())
+                    .collect();
+                (!apps.is_empty()).then(|| (group.clone(), apps))
+            })
+            .collect()
+    }
+
     pub(crate) fn notify(&self, app: &AppId) {
         for line in self.lines().values() {
             if line.members.contains(app) {
@@ -240,6 +264,47 @@ mod tests {
         assert!(!waiters.may_start(&c));
         drop(next);
         assert!(waiters.lines().is_empty());
+    }
+
+    #[test]
+    fn a_snapshot_keeps_current_deployments_in_fifo_order_and_omits_obsolete_tickets() {
+        let waiters = Arc::new(Waiters::default());
+        let replaced = member("replaced");
+        let mut moved = member("moved");
+        let mut stopped = member("stopped");
+        let first = member("z-first");
+        let mut replacement = replaced.clone();
+        replacement.deployment_id = DeploymentId::parse("replacement").unwrap();
+        let group = first.activation_group.clone().unwrap();
+        let settings = ActivationGroupsConfig {
+            wait_timeout_ms: 500,
+            max_waiting_per_group: 8.try_into().unwrap(),
+        };
+        let mut tickets = [
+            replaced,
+            moved.clone(),
+            stopped.clone(),
+            member("removed"),
+            first.clone(),
+            first.clone(),
+            replacement.clone(),
+        ]
+        .iter()
+        .map(|app| {
+            waiters
+                .join(&group, app, settings, Instant::now() + Duration::from_secs(1))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+        moved.activation_group = Some(ActivationGroupId::parse("two").unwrap());
+        stopped.desired_state = DesiredInstanceState::Stopped;
+        let current = [replacement.clone(), moved, stopped, first.clone()];
+        assert_eq!(
+            waiters.snapshot(&current)[&group],
+            [first.app_id, replacement.app_id]
+        );
+        tickets.clear();
+        assert!(waiters.snapshot(&current).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
