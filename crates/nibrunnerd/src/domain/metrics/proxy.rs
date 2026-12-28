@@ -132,6 +132,8 @@ pub struct AppProxy {
     pub request_micros: u64,
     pub unreachable: u64,
     pub open: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_completed_at_ms: Option<i64>,
     pub raw_sessions: [[u64; RAW_OUTCOMES.len()]; PROTOCOLS.len()],
     pub raw_bytes_in: [u64; PROTOCOLS.len()],
     pub raw_bytes_out: [u64; PROTOCOLS.len()],
@@ -146,6 +148,7 @@ impl AppProxy {
         self.request_micros += other.request_micros;
         self.unreachable += other.unreachable;
         self.open += other.open;
+        self.last_completed_at_ms = self.last_completed_at_ms.max(other.last_completed_at_ms);
         for (total, counts) in self.raw_sessions.iter_mut().zip(other.raw_sessions) {
             for (total, count) in total.iter_mut().zip(counts) {
                 *total += count;
@@ -181,6 +184,7 @@ impl Drop for OpenRequest {
         let mut apps = self.apps.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(app) = apps.get_mut(&self.app_id) {
             app.open = app.open.saturating_sub(1);
+            app.last_completed_at_ms = app.last_completed_at_ms.max(Some(crate::clock::now_ms()));
         }
         drop(apps);
         self.changed.notify_waiters();
@@ -632,6 +636,42 @@ mod tests {
         assert!(metrics.open_requests().is_empty());
     }
 
+    #[test]
+    fn combining_worker_samples_keeps_the_latest_request_completion() {
+        let metrics = ProxyMetrics::default();
+        metrics.app(&app_id(), |app| app.last_completed_at_ms = Some(20));
+        let worker_sample = |last_completed_at_ms| {
+            let mut sample = ProxyMetrics::default().snapshot();
+            sample.apps.entry(app_id()).or_default().last_completed_at_ms = last_completed_at_ms;
+            sample
+        };
+        metrics.worker_samples(vec![
+            worker_sample(Some(30)),
+            worker_sample(None),
+            worker_sample(Some(10)),
+        ]);
+
+        assert_eq!(metrics.of(&app_id()).last_completed_at_ms, Some(30));
+        assert_eq!(metrics.snapshot().apps[&app_id()].last_completed_at_ms, Some(30));
+    }
+
+    #[test]
+    fn a_legacy_worker_sample_has_no_request_completion_time() {
+        let app: AppProxy = serde_json::from_value(serde_json::json!({
+            "requests": [0, 1, 0, 0, 0],
+            "request_count": 1,
+            "request_micros": 100,
+            "unreachable": 0,
+            "open": 0,
+            "raw_sessions": [[0, 0, 0, 0], [0, 0, 0, 0]],
+            "raw_bytes_in": [0, 0],
+            "raw_bytes_out": [0, 0],
+        }))
+        .unwrap();
+        assert_eq!(app.request_count, 1);
+        assert_eq!(app.last_completed_at_ms, None);
+    }
+
     fn lines_for<'a>(page: &'a str, name: &str) -> Vec<&'a str> {
         page.lines()
             .filter(|line| line.starts_with(&format!("{name}{{")) || line.starts_with(&format!("{name} ")))
@@ -757,9 +797,11 @@ mod tests {
             "an app with nothing open is not listed"
         );
         assert_eq!(metrics.open_requests_for(&other), 0);
+        assert_eq!(metrics.of(&app_id()).last_completed_at_ms, None);
 
         drop(first);
         assert_eq!(metrics.open_requests_for(&app_id()), 1);
+        assert!(metrics.of(&app_id()).last_completed_at_ms.is_some());
         drop(second);
         assert_eq!(metrics.open_requests_for(&app_id()), 0);
         assert!(metrics.open_requests().is_empty());
