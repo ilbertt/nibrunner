@@ -597,6 +597,8 @@ pub(crate) mod tests {
                 zerofs: "none".into(),
                 firecracker: "v1".into(),
             },
+            capabilities: None,
+            activation_groups: Vec::new(),
             volumes: vec![],
             instances: vec![],
             checkpoints: vec![],

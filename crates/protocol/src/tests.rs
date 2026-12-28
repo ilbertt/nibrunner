@@ -776,6 +776,7 @@ fn a_report_keeps_unknown_compute_null_and_omits_unknown_optional_details() {
         deployment_id: DeploymentId::parse("dep-1").unwrap(),
         state: InstanceState::Running,
         pending_reason: None,
+        last_activation_refusal: None,
         host_port: HostPort::new(21000).ok(),
         guest_ipv4: None,
         layer_digests: Vec::new(),
@@ -796,6 +797,7 @@ fn a_report_keeps_unknown_compute_null_and_omits_unknown_optional_details() {
     assert!(written.get("message").is_none());
     assert!(written.get("lastRestart").is_none());
     assert!(written.get("pendingReason").is_none());
+    assert!(written.get("lastActivationRefusal").is_none());
     assert_eq!(written["hostPort"], 21000);
 }
 
@@ -811,6 +813,7 @@ fn a_report_written_before_a_tenant_had_ever_restarted_still_reads_back() {
     let read: ReportedInstance = serde_json::from_value(older).unwrap();
     assert_eq!(read.last_restart, None);
     assert_eq!(read.pending_reason, None);
+    assert_eq!(read.last_activation_refusal, None);
     assert_eq!(read.validated_at, None);
     assert_eq!(read.restart_count, 0);
 }
@@ -1183,6 +1186,8 @@ mod schema {
                 zerofs: "0.5.0".into(),
                 firecracker: "1.12.0".into(),
             },
+            capabilities: None,
+            activation_groups: Vec::new(),
             volumes: vec![ReportedVolume {
                 usage: None,
                 volume_id: VolumeId::parse("vol-1").unwrap(),
@@ -1199,6 +1204,7 @@ mod schema {
                 deployment_id: DeploymentId::parse("dep-1").unwrap(),
                 state: InstanceState::Running,
                 pending_reason: None,
+                last_activation_refusal: None,
                 host_port: HostPort::new(21000).ok(),
                 guest_ipv4: Some(Ipv4Address::parse("10.201.0.2").unwrap()),
                 layer_digests: vec![
@@ -1496,6 +1502,105 @@ mod schema {
         let read: HostReportedState = serde_json::from_value(measured).unwrap();
         assert!(read.instances[0].compute.is_some());
         assert!(read.volumes[0].usage.is_some());
+    }
+
+    #[test]
+    fn legacy_reports_can_omit_activation_group_fields() {
+        let validator = validator(crate::schema::reported_state());
+        let legacy = reported_json();
+        assert!(legacy.get("capabilities").is_none());
+        assert!(legacy.get("activationGroups").is_none());
+        assert!(legacy.pointer("/instances/0/lastActivationRefusal").is_none());
+        assert!(validator.is_valid(&legacy));
+        let read: HostReportedState = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(read.capabilities.is_none());
+        assert!(read.activation_groups.is_empty());
+        assert!(read.instances[0].last_activation_refusal.is_none());
+        assert_eq!(serde_json::to_value(read).unwrap(), legacy);
+
+        let empty_groups = with(legacy.clone(), "/activationGroups", serde_json::json!([]));
+        assert!(validator.is_valid(&empty_groups));
+        let read: HostReportedState = serde_json::from_value(empty_groups).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), legacy);
+
+        let other_capabilities = with(legacy, "/capabilities", serde_json::json!({}));
+        assert!(validator.is_valid(&other_capabilities));
+        let read: HostReportedState = serde_json::from_value(other_capabilities.clone()).unwrap();
+        assert!(read.capabilities.as_ref().unwrap().activation_groups.is_none());
+        assert_eq!(serde_json::to_value(read).unwrap(), other_capabilities);
+    }
+
+    #[test]
+    fn an_activation_group_report_keeps_capabilities_occupancy_and_per_deployment_refusals() {
+        let validator = validator(crate::schema::reported_state());
+        let groups = serde_json::json!([{
+            "id": "g-7",
+            "maxActive": 5,
+            "pinnedAppIds": ["a"],
+            "activeAppIds": ["a", "b", "c", "d"],
+            "reservedAppIds": ["e"],
+            "waitingAppIds": ["g", "f"],
+            "overCapacity": false,
+            "blockedReason": "all-busy"
+        }]);
+        let document = reported_json();
+        let reported_at = document["reportedAt"].clone();
+        let document = with(document, "/activationGroups", groups);
+        let document = with(
+            document,
+            "/instances/0/lastActivationRefusal",
+            serde_json::json!({ "reason": "group-timeout", "at": reported_at }),
+        );
+        let document = with(
+            document,
+            "/capabilities",
+            serde_json::json!({
+                "activationGroups": {
+                    "version": 1,
+                    "enabled": true,
+                    "scope": "host",
+                    "policies": ["lru", "fifo", "none"],
+                    "constraints": ["minIdleMs", "minResidencyMs"]
+                }
+            }),
+        );
+        assert!(validator.is_valid(&document));
+        let read: HostReportedState = serde_json::from_value(document.clone()).unwrap();
+        let capability = read
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .activation_groups
+            .as_ref()
+            .unwrap();
+        assert!(capability.enabled);
+        assert_eq!(capability.scope, ActivationGroupScope::Host);
+        assert_eq!(
+            read.activation_groups[0].blocked_reason,
+            Some(ActivationGroupBlockedReason::AllBusy)
+        );
+        assert_eq!(
+            read.instances[0].last_activation_refusal.as_ref().unwrap().reason,
+            ActivationRefusalReason::GroupTimeout
+        );
+        assert_eq!(serde_json::to_value(read).unwrap(), document);
+
+        let mut disabled_capabilities = document["capabilities"].clone();
+        disabled_capabilities["activationGroups"]["enabled"] = false.into();
+        let disabled = with(reported_json(), "/capabilities", disabled_capabilities);
+        assert!(validator.is_valid(&disabled));
+        let read: HostReportedState = serde_json::from_value(disabled.clone()).unwrap();
+        assert!(
+            !read
+                .capabilities
+                .as_ref()
+                .unwrap()
+                .activation_groups
+                .as_ref()
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(serde_json::to_value(read).unwrap(), disabled);
     }
 
     #[test]

@@ -230,6 +230,7 @@ pub fn reported_instance(edit: impl FnOnce(&mut ReportedInstance)) -> ReportedIn
         deployment_id: deployment_id(),
         state: InstanceState::Running,
         pending_reason: None,
+        last_activation_refusal: None,
         host_port: None,
         guest_ipv4: None,
         layer_digests: Vec::new(),

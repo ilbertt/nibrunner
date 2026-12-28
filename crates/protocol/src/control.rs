@@ -642,6 +642,25 @@ pub enum PendingReason {
     ActivationGroupFull,
 }
 
+/// Why the last request to activate the deployment was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ActivationRefusalReason {
+    GroupTimeout,
+    GroupQueueFull,
+    HostMemory,
+    SnapshotFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ReportedActivationRefusal {
+    pub reason: ActivationRefusalReason,
+    pub at: Timestamp,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -651,6 +670,9 @@ pub struct ReportedInstance {
     pub state: InstanceState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reason: Option<PendingReason>,
+    /// The latest refusal for this `deploymentId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activation_refusal: Option<ReportedActivationRefusal>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[cfg_attr(
         feature = "schema",
@@ -740,6 +762,85 @@ pub struct ReportedExport {
     pub message: Option<StateMessage>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ActivationGroupScope {
+    Host,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ActivationGroupPolicy {
+    Lru,
+    Fifo,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum ActivationGroupConstraint {
+    MinIdleMs,
+    MinResidencyMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationGroupCapability {
+    #[cfg_attr(feature = "schema", schemars(range(max = u32::MAX)))]
+    pub version: NonZeroU32,
+    /// Whether this host currently accepts and enforces activation groups.
+    pub enabled: bool,
+    pub scope: ActivationGroupScope,
+    pub policies: Vec<ActivationGroupPolicy>,
+    pub constraints: Vec<ActivationGroupConstraint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct HostCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_groups: Option<ActivationGroupCapability>,
+}
+
+/// The current condition preventing progress for the group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ActivationGroupBlockedReason {
+    AllBusy,
+    PinnedCapacity,
+    NoEviction,
+    UnknownOccupancy,
+    MinimumResidency,
+    MinimumIdle,
+    SnapshotBackoff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ReportedActivationGroup {
+    pub id: ActivationGroupId,
+    #[cfg_attr(feature = "schema", schemars(range(max = u32::MAX)))]
+    pub max_active: NonZeroU32,
+    /// Members entitled to capacity, which can include active and reserved members.
+    pub pinned_app_ids: Vec<AppId>,
+    pub active_app_ids: Vec<AppId>,
+    /// Members with a startup reservation. Disjoint from `activeAppIds`.
+    pub reserved_app_ids: Vec<AppId>,
+    /// Distinct queued members in scheduling order.
+    pub waiting_app_ids: Vec<AppId>,
+    /// Active and reserved members together exceed `maxActive`.
+    pub over_capacity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<ActivationGroupBlockedReason>,
+}
+
 /// What one host is running, as the daemon last wrote it to `reported.json` in its
 /// `paths.state_dir`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -754,6 +855,10 @@ pub struct HostReportedState {
     /// What is left once every booted app is taken off.
     pub allocatable: HostCapacity,
     pub versions: HostVersions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<HostCapabilities>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activation_groups: Vec<ReportedActivationGroup>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[cfg_attr(
         feature = "schema",
