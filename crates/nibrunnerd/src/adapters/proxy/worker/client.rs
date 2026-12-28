@@ -90,6 +90,22 @@ impl HttpWorkerClient {
         }
     }
 
+    pub(super) async fn wait_until_idle(&self, app_id: &AppId) -> io::Result<()> {
+        let (mut stream, reply) = self.request(Request::WaitUntilIdle(app_id.clone())).await?;
+        if matches!(&reply, Reply::Failed(message) if message == wire::INVALID_REQUEST) {
+            // A draining worker from before this operation can only report a point-in-time count.
+            if self.active().await?.contains_key(app_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the HTTP worker cannot notify when active requests finish",
+                ));
+            }
+            return Ok(());
+        }
+        Self::ready(reply)?;
+        Self::ready(wire::read(&mut stream).await?)
+    }
+
     pub async fn drain(&self) -> io::Result<()> {
         self.acknowledged(Request::Drain).await
     }

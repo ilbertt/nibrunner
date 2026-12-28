@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use protocol::{AppId, DeploymentId};
 use tokio::sync::watch;
 
+use crate::domain::metrics::proxy::{OpenRequest, ProxyMetrics};
+
 use super::router::Route;
 
 #[derive(Default)]
@@ -33,7 +35,7 @@ pub(super) struct Activity {
 }
 
 pub(super) enum Admission {
-    Admitted(RequestActivity),
+    Admitted(RequestActivity, OpenRequest),
     Suspended(watch::Receiver<()>),
 }
 
@@ -42,7 +44,7 @@ impl Activity {
         self.apps.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(super) fn admit(&self, route: &Route) -> Admission {
+    pub(super) fn admit(&self, route: &Route, metrics: &ProxyMetrics) -> Admission {
         let mut apps = self.apps();
         let activity = apps.entry(route.app_id.clone()).or_default();
         if let Some(suspension) = &activity.suspension {
@@ -50,11 +52,14 @@ impl Activity {
         }
         activity.set_deployment(Some(&route.deployment_id));
         activity.requests += 1;
-        Admission::Admitted(RequestActivity {
-            activity: self.clone(),
-            app_id: route.app_id.clone(),
-            deployment: route.deployment_id.clone(),
-        })
+        Admission::Admitted(
+            RequestActivity {
+                activity: self.clone(),
+                app_id: route.app_id.clone(),
+                deployment: route.deployment_id.clone(),
+            },
+            metrics.open(&route.app_id),
+        )
     }
 
     pub(super) fn prepare_suspension(&self, app_id: &AppId) -> Option<RouterSuspensionLease> {

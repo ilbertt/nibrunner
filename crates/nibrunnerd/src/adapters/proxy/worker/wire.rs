@@ -12,6 +12,7 @@ use tokio::net::UnixStream;
 use crate::domain::report::routes::RouteTarget;
 
 pub(super) const NOT_LISTENING: &str = "the worker is not accepting requests";
+pub(super) const INVALID_REQUEST: &str = "invalid worker request";
 pub(super) const DESCRIPTOR_READY: u8 = b'R';
 pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const MESSAGE_LIMIT: u64 = 8 * 1024 * 1024;
@@ -28,6 +29,7 @@ pub(super) enum Request {
     Close(AppId),
     Discard(AppId),
     PrepareSuspension(AppId),
+    WaitUntilIdle(AppId),
 }
 
 #[derive(Serialize, Deserialize)]
