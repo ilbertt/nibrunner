@@ -6,6 +6,7 @@ use protocol::{
 
 use super::{hold_http, note_attempt, SLEEP_CONCURRENCY, SLEEP_RETRY};
 use crate::domain::activation::eviction::{self, Candidate};
+use crate::domain::activation::groups::Exchange;
 use crate::domain::activation::SleepReason;
 use crate::domain::backoff::backoff_delay_ms;
 use crate::domain::metrics::sleep_wake::SleepOutcome;
@@ -158,9 +159,9 @@ impl Pool {
             if ranked.victim.as_ref() != Some(&app) {
                 continue;
             }
-            if self.changed.has_changed().unwrap_or(true) {
+            let Some(_exchange) = Exchange::claim(host, &self.policy.id, &app, &self.changed).await else {
                 return false;
-            }
+            };
             let outcome = suspend_instance(host, &app, SleepReason::GroupPressure).await;
             note_attempt(host, &app, outcome).await;
             if outcome == Some(SleepOutcome::Slept) {
