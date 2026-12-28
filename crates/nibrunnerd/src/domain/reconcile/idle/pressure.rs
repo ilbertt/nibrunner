@@ -20,23 +20,45 @@ struct Pool {
     changed: tokio::sync::watch::Receiver<u64>,
 }
 
+struct Occupancy {
+    occupied: BTreeSet<AppId>,
+    dynamic: BTreeSet<AppId>,
+}
+
+impl Occupancy {
+    fn needs_place(&self, group: &ActivationGroup, incoming: Option<&AppId>) -> bool {
+        let limit = group.max_active.get() as usize;
+        match incoming {
+            None => self.occupied.len() > limit,
+            Some(app) => self.occupied.len() == limit && !self.occupied.contains(app),
+        }
+    }
+}
+
 impl Pool {
-    async fn excess(&self, host: &Host) -> Option<BTreeSet<AppId>> {
+    async fn occupancy(&self, host: &Host) -> Option<Occupancy> {
         let ids: Vec<_> = self.members.keys().cloned().collect();
         let claimed: BTreeSet<_> = ids.iter().filter(|id| host.state.has_guest_start(id)).collect();
         let statuses = host.vms.statuses(&ids).await;
-        let mut occupied = 0;
-        let mut candidates = BTreeSet::new();
+        let mut occupied = BTreeSet::new();
+        let mut dynamic = BTreeSet::new();
         for (app, (_, state)) in &self.members {
             let live = statuses.get(app)?.active;
             if *state == DesiredInstanceState::Running || live || claimed.contains(app) {
-                occupied += 1;
+                occupied.insert(app.clone());
             }
             if live && *state == DesiredInstanceState::OnRequest && !claimed.contains(app) {
-                candidates.insert(app.clone());
+                dynamic.insert(app.clone());
             }
         }
-        (occupied > self.policy.max_active.get()).then_some(candidates)
+        Some(Occupancy { occupied, dynamic })
+    }
+
+    async fn candidates(&self, host: &Host, incoming: Option<&AppId>) -> Option<BTreeSet<AppId>> {
+        let occupancy = self.occupancy(host).await?;
+        occupancy
+            .needs_place(&self.policy, incoming)
+            .then_some(occupancy.dynamic)
     }
 
     fn candidate(&self, host: &Host, snapshot: &HostSnapshot, app: &AppId) -> Option<Candidate> {
@@ -88,7 +110,7 @@ impl Pool {
     }
 
     async fn reclaim(&self, host: &Host) -> bool {
-        let Some(mut live) = self.excess(host).await else {
+        let Some(mut live) = self.candidates(host, None).await else {
             return false;
         };
         if host.refresh_http_metrics().await.is_err() {
@@ -109,7 +131,7 @@ impl Pool {
             let Some(http) = hold_http(host, &app).await else {
                 continue;
             };
-            let Some(current) = self.excess(host).await else {
+            let Some(current) = self.candidates(host, None).await else {
                 return false;
             };
             if !current.contains(&app) {
@@ -148,41 +170,44 @@ impl Pool {
     }
 }
 
-pub(super) async fn reclaim_excess(host: &Host) {
-    let pools = {
-        let cache = host.cache.lock().await;
-        let Some(desired) = cache.latest() else { return };
-        let mut pools: BTreeMap<_, _> = desired
-            .activation_groups
-            .iter()
-            .filter(|group| !matches!(group.eviction, ActivationGroupEviction::None {}))
-            .map(|group| {
-                (
-                    &group.id,
-                    Pool {
-                        policy: group.clone(),
-                        members: BTreeMap::new(),
-                        changed: cache.watch(),
-                    },
-                )
-            })
-            .collect();
-        if pools.is_empty() {
-            return;
-        }
-        for member in &desired.instances {
-            if let Some(pool) = member.activation_group.as_ref().and_then(|id| pools.get_mut(id)) {
-                pool.members.insert(
-                    member.app_id.clone(),
-                    (member.deployment_id.clone(), member.desired_state),
-                );
-            }
-        }
-        pools
-            .into_values()
-            .filter(|pool| pool.members.len() > pool.policy.max_active.get() as usize)
-            .collect::<Vec<_>>()
+fn pools(cache: &crate::desired::DesiredStateCache) -> Vec<Pool> {
+    let Some(desired) = cache.latest() else {
+        return Vec::new();
     };
+    let mut pools: BTreeMap<_, _> = desired
+        .activation_groups
+        .iter()
+        .filter(|group| !matches!(group.eviction, ActivationGroupEviction::None {}))
+        .map(|group| {
+            (
+                &group.id,
+                Pool {
+                    policy: group.clone(),
+                    members: BTreeMap::new(),
+                    changed: cache.watch(),
+                },
+            )
+        })
+        .collect();
+    if pools.is_empty() {
+        return Vec::new();
+    }
+    for member in &desired.instances {
+        if let Some(pool) = member.activation_group.as_ref().and_then(|id| pools.get_mut(id)) {
+            pool.members.insert(
+                member.app_id.clone(),
+                (member.deployment_id.clone(), member.desired_state),
+            );
+        }
+    }
+    pools
+        .into_values()
+        .filter(|pool| pool.members.len() > pool.policy.max_active.get() as usize)
+        .collect::<Vec<_>>()
+}
+
+pub(super) async fn reclaim_excess(host: &Host) {
+    let pools = pools(&*host.cache.lock().await);
     futures::stream::iter(pools)
         .for_each_concurrent(SLEEP_CONCURRENCY, |pool| async move {
             if pool.reclaim(host).await {
@@ -240,6 +265,30 @@ mod tests {
             ..Default::default()
         });
         host
+    }
+
+    #[test]
+    fn only_demand_for_a_new_member_needs_an_exchange_at_the_limit() {
+        let mut group = ActivationGroup {
+            id: ActivationGroupId::parse("g").unwrap(),
+            max_active: NonZeroU32::new(2).unwrap(),
+            eviction: ActivationGroupEviction::Lru {},
+            constraints: ActivationGroupConstraints::default(),
+        };
+        let resident = app_id();
+        let incoming = AppId::parse("incoming").unwrap();
+        let occupied = Occupancy {
+            occupied: BTreeSet::from([resident.clone(), AppId::parse("pinned").unwrap()]),
+            dynamic: BTreeSet::from([resident.clone()]),
+        };
+        assert!(!occupied.needs_place(&group, None));
+        assert!(!occupied.needs_place(&group, Some(&resident)));
+        assert!(occupied.needs_place(&group, Some(&incoming)));
+        group.max_active = NonZeroU32::new(3).unwrap();
+        assert!(!occupied.needs_place(&group, Some(&incoming)));
+        group.max_active = NonZeroU32::MIN;
+        assert!(occupied.needs_place(&group, None));
+        assert!(!occupied.needs_place(&group, Some(&incoming)));
     }
 
     #[tokio::test]
