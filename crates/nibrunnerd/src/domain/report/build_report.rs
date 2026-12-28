@@ -12,7 +12,7 @@ pub fn to_reported_instance(record: &InstanceRecord) -> ReportedInstance {
         deployment_id: record.deployment_id.clone(),
         state: record.state,
         pending_reason: record.pending_reason.filter(|_| record.is_activation_deferred()),
-        last_activation_refusal: None,
+        last_activation_refusal: record.last_activation_refusal.clone(),
         host_port: record.host_port,
         guest_ipv4: record.guest_ipv4.clone(),
         layer_digests: record.layer_digests.clone(),
