@@ -1,4 +1,4 @@
-mod pressure;
+pub(crate) mod pressure;
 
 // What decides that an instance should sleep now lives in `domain::activation`, which reads a
 // policy rather than a timeout. The constant stays reachable from here because it is the default
