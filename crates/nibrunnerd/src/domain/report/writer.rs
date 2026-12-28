@@ -47,7 +47,9 @@ pub async fn build(host: &Host, versions: HostVersions) -> HostReportedState {
         accepted_revision: snapshot.accepted_revision.clone(),
         message: snapshot.desired_refusal.clone(),
     });
-    report.capabilities = Some(activation_groups::capabilities());
+    report.capabilities = Some(activation_groups::capabilities(
+        host.config.activation_groups.is_some(),
+    ));
     report.activation_groups = activation_groups::observe(host, report.accepted_digest.as_ref()).await;
     for instance in &mut report.instances {
         instance.compute = (instance.state != protocol::InstanceState::Idle)
@@ -264,6 +266,22 @@ mod tests {
 
         host.remember_host_id("host-9").await;
         assert_eq!(host_id_of(&host).await.as_str(), "host-7");
+    }
+
+    #[tokio::test]
+    async fn an_enabled_host_advertises_activation_groups_before_accepting_a_revision() {
+        let mut host = test_host().await;
+        std::sync::Arc::get_mut(&mut host.host)
+            .unwrap()
+            .config
+            .activation_groups = crate::config::HostConfig::example().activation_groups;
+        let report = build(&host, versions()).await;
+        assert!(report.accepted_revision.is_none());
+        let capability = report.capabilities.unwrap().activation_groups.unwrap();
+        assert!(capability.enabled);
+        assert_eq!(capability.scope, protocol::ActivationGroupScope::Host);
+        use protocol::ActivationGroupPolicy::{Fifo, Lru, None as NoEviction};
+        assert_eq!(capability.policies, [Lru, Fifo, NoEviction]);
     }
 
     #[tokio::test]

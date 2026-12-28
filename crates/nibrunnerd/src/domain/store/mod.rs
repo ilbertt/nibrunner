@@ -17,6 +17,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("the accepted desired state requires activation groups. Restore [activation_groups] until the host accepts an ungrouped revision")]
+    ActivationGroupsRequired,
     #[error("{path} could not be opened: {reason}")]
     Unopenable { path: String, reason: String },
     #[error("the host's own notes could not be read: {0}")]

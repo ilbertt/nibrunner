@@ -6,7 +6,7 @@
   "type": "object",
   "properties": {
     "activationGroups": {
-      "description": "Host-local activation groups. The daemon currently refuses nonempty lists while enforcement\nis under development.",
+      "description": "Host-local activation groups. A nonempty list requires the host to report\n`capabilities.activationGroups.enabled` and support the selected policies and constraints.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/ActivationGroup"
