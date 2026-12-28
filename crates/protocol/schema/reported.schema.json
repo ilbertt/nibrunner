@@ -27,9 +27,25 @@
         }
       ]
     },
+    "activationGroups": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ReportedActivationGroup"
+      }
+    },
     "allocatable": {
       "description": "What is left once every booted app is taken off.",
       "$ref": "#/$defs/HostCapacity"
+    },
+    "capabilities": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HostCapabilities"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "capacity": {
       "description": "What the machine has.",
@@ -107,6 +123,92 @@
     "exports"
   ],
   "$defs": {
+    "ActivationGroupBlockedReason": {
+      "description": "The current condition preventing progress for the group.",
+      "type": "string",
+      "enum": [
+        "all-busy",
+        "pinned-capacity",
+        "no-eviction",
+        "unknown-occupancy",
+        "minimum-residency",
+        "minimum-idle",
+        "snapshot-backoff"
+      ]
+    },
+    "ActivationGroupCapability": {
+      "type": "object",
+      "properties": {
+        "constraints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ActivationGroupConstraint"
+          }
+        },
+        "enabled": {
+          "description": "Whether this host currently accepts and enforces activation groups.",
+          "type": "boolean"
+        },
+        "policies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ActivationGroupPolicy"
+          }
+        },
+        "scope": {
+          "$ref": "#/$defs/ActivationGroupScope"
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1
+        }
+      },
+      "required": [
+        "version",
+        "enabled",
+        "scope",
+        "policies",
+        "constraints"
+      ]
+    },
+    "ActivationGroupConstraint": {
+      "type": "string",
+      "enum": [
+        "minIdleMs",
+        "minResidencyMs"
+      ]
+    },
+    "ActivationGroupId": {
+      "description": "an identifier",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"
+    },
+    "ActivationGroupPolicy": {
+      "type": "string",
+      "enum": [
+        "lru",
+        "fifo",
+        "none"
+      ]
+    },
+    "ActivationGroupScope": {
+      "type": "string",
+      "enum": [
+        "host"
+      ]
+    },
+    "ActivationRefusalReason": {
+      "description": "Why the last request to activate the deployment was refused.",
+      "type": "string",
+      "enum": [
+        "group-timeout",
+        "group-queue-full",
+        "host-memory",
+        "snapshot-failed"
+      ]
+    },
     "AppId": {
       "description": "an identifier",
       "type": "string",
@@ -235,6 +337,21 @@
         "usedBytes",
         "measuredAt"
       ]
+    },
+    "HostCapabilities": {
+      "type": "object",
+      "properties": {
+        "activationGroups": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActivationGroupCapability"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
     },
     "HostCapacity": {
       "type": "object",
@@ -372,6 +489,85 @@
         "schedule",
         "command",
         "nextRunAt"
+      ]
+    },
+    "ReportedActivationGroup": {
+      "type": "object",
+      "properties": {
+        "activeAppIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppId"
+          }
+        },
+        "blockedReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActivationGroupBlockedReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/ActivationGroupId"
+        },
+        "maxActive": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "overCapacity": {
+          "description": "Active and reserved members together exceed `maxActive`.",
+          "type": "boolean"
+        },
+        "pinnedAppIds": {
+          "description": "Members entitled to capacity, which can include active and reserved members.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppId"
+          }
+        },
+        "reservedAppIds": {
+          "description": "Members with a startup reservation. Disjoint from `activeAppIds`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppId"
+          }
+        },
+        "waitingAppIds": {
+          "description": "Distinct queued members in scheduling order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppId"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "maxActive",
+        "pinnedAppIds",
+        "activeAppIds",
+        "reservedAppIds",
+        "waitingAppIds",
+        "overCapacity"
+      ]
+    },
+    "ReportedActivationRefusal": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "reason": {
+          "$ref": "#/$defs/ActivationRefusalReason"
+        }
+      },
+      "required": [
+        "reason",
+        "at"
       ]
     },
     "ReportedCheckpoint": {
@@ -520,6 +716,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/HostPort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastActivationRefusal": {
+          "description": "The latest refusal for this `deploymentId`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReportedActivationRefusal"
             },
             {
               "type": "null"
