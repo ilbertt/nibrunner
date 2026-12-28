@@ -13,6 +13,8 @@ pub struct HealthTracker {
     pub consecutive_failures: u32,
     pub ever_healthy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ready_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_healthy_at: Option<Timestamp>,
     /// How the latest of the failures in a row went; nothing once a probe finds the tenant well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,10 +40,15 @@ pub fn apply_probe(
         };
     }
     let consecutive_successes = tracker.consecutive_successes + 1;
+    let reached_threshold = consecutive_successes >= healthy_threshold;
     HealthTracker {
         consecutive_successes,
         consecutive_failures: 0,
-        ever_healthy: tracker.ever_healthy || consecutive_successes >= healthy_threshold,
+        ever_healthy: tracker.ever_healthy || reached_threshold,
+        ready_at: tracker
+            .ready_at
+            .clone()
+            .or_else(|| reached_threshold.then(|| at.clone())),
         last_healthy_at: Some(at.clone()),
         last_failure: None,
     }
@@ -383,6 +390,38 @@ mod tests {
         assert_eq!(then_failed.consecutive_successes, 0);
         assert_eq!(then_failed.consecutive_failures, 1);
         assert!(then_failed.ever_healthy);
+    }
+
+    #[test]
+    fn readiness_keeps_the_first_threshold_crossing_through_later_probes() {
+        let first = probe(&initial_tracker(), true, 2);
+        assert_eq!(first.ready_at, None);
+
+        let ready_at = Timestamp::from_epoch_ms(2);
+        let ready = apply_probe(&first, Ok(()), &ready_at, 2);
+        assert_eq!(ready.ready_at.as_ref(), Some(&ready_at));
+
+        let failed = probe(&ready, false, 2);
+        let recovered = probe(&probe(&failed, true, 2), true, 2);
+        assert_eq!(recovered.ready_at, Some(ready_at));
+        assert_eq!(recovered.last_healthy_at, Some(observed_at()));
+    }
+
+    #[test]
+    fn a_legacy_tracker_dates_readiness_from_a_new_observation() {
+        let tracker: HealthTracker = serde_json::from_value(serde_json::json!({
+            "consecutiveSuccesses": 2,
+            "consecutiveFailures": 0,
+            "everHealthy": true,
+            "lastHealthyAt": OBSERVED_AT,
+        }))
+        .unwrap();
+        assert_eq!(tracker.ready_at, None);
+
+        let at = Timestamp::from_epoch_ms(observed_at().epoch_ms() + 1);
+        let ready = apply_probe(&tracker, Ok(()), &at, 2);
+        let restored: HealthTracker = serde_json::from_value(serde_json::to_value(ready).unwrap()).unwrap();
+        assert_eq!(restored.ready_at, Some(at));
     }
 
     #[test]

@@ -786,6 +786,8 @@ pub async fn resume_instance(host: &Host, desired: &DesiredInstance) -> Result<W
                 .update_record(&desired.app_id, |record| {
                     record.state = InstanceState::Starting;
                     record.started_at = Some(started_at);
+                    record.health.ready_at = None;
+                    record.health.consecutive_successes = 0;
                     record.stop_requested = false;
                     record.message = None;
                 })
@@ -996,11 +998,13 @@ async fn settle(
         // every second.
         let said = unwell(state, &health, &record);
         let mut observed_validation = false;
+        let mut observed_readiness = false;
         host.state
             .update_record(&record.app_id, |latest| {
                 if !latest.has_same_start(&record) {
                     return;
                 }
+                observed_readiness = latest.health.ready_at.is_none() && health.ready_at.is_some();
                 latest.health = health;
                 if latest.validated_at.is_none() {
                     observed_validation = validated_at.is_some();
@@ -1011,7 +1015,7 @@ async fn settle(
                 }
             })
             .await;
-        if observed_validation {
+        if observed_validation || observed_readiness {
             host.state.signal_report();
         }
         return;
@@ -2232,6 +2236,7 @@ mod tests {
         host.state
             .put_record(instance_record(|record| {
                 record.validated_at = validated_at.clone();
+                record.health.ready_at = validated_at.clone();
                 record.restart_count = 5;
                 record.last_restart = Some(reported_restart(|_| {}));
                 record.stop_requested = false;
@@ -2245,6 +2250,7 @@ mod tests {
         assert_eq!(record.restart_count, 0);
         assert_eq!(record.last_restart, None);
         assert_eq!(record.validated_at, validated_at);
+        assert_eq!(record.health.ready_at, None);
         assert!(record.started_at.is_some());
         assert!(!record.stop_requested);
         assert_eq!(
@@ -2587,6 +2593,42 @@ mod tests {
         );
         assert_eq!(record.health.consecutive_failures, 0, "it is never asked again");
         assert_eq!(record.message, None);
+        assert_eq!(record.validated_at, validated_at);
+    }
+
+    #[tokio::test]
+    async fn a_restored_guest_dates_readiness_from_fresh_probes() {
+        let host = test_host().await;
+        host.volumes.provision(&desired_volume(|_| {})).await.unwrap();
+        let port = listening().await;
+        let mut sleeping = well_until_now(port);
+        let validated_at = sleeping.started_at.clone();
+        sleeping.state = InstanceState::Idle;
+        sleeping.on_request = true;
+        sleeping.validated_at = validated_at.clone();
+        sleeping.health.ready_at = validated_at.clone();
+        sleeping.health.consecutive_successes = 2;
+        sleeping.health_check = protocol::HealthCheck::Tcp {
+            probe: protocol::Probe {
+                healthy_threshold: 2,
+                ..*TCP_HEALTH_CHECK.probe()
+            },
+        };
+        host.state.put_record(sleeping).await;
+
+        assert_eq!(
+            resume_instance(&host, &on_request()).await.unwrap(),
+            WakeOutcome::Restored
+        );
+        let record = host.state.record(&app_id()).await.unwrap();
+        assert_eq!(record.health.ready_at, None);
+        assert_eq!(record.validated_at, validated_at);
+        host.vms.set_status(up());
+
+        assert_eq!(probed(&host).await.health.ready_at, None);
+        let record = probed(&host).await;
+        assert!(record.health.ready_at.is_some());
+        assert_eq!(record.health.ready_at, record.health.last_healthy_at);
         assert_eq!(record.validated_at, validated_at);
     }
 
