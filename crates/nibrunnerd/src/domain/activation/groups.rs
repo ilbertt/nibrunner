@@ -105,6 +105,7 @@ pub(crate) async fn reserve(host: &Host, wanted: &DesiredInstance) -> Result<Gue
         return Err(Denial::Full);
     }
     check.room(&claimed, &statuses)?;
+    host.state.waiting.admitted(wanted);
     Ok(host.state.guest_start(app))
 }
 

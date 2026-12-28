@@ -93,6 +93,7 @@ pub struct AppWaker {
 
 impl AppWaker {
     pub fn new(host: Arc<Host>) -> Arc<Self> {
+        host.state.waiting.track(&host.metrics);
         Arc::new(Self {
             host,
             in_flight: Arc::new(Mutex::new(BTreeMap::new())),
