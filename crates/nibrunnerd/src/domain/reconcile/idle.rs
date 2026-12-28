@@ -1,3 +1,5 @@
+mod pressure;
+
 // What decides that an instance should sleep now lives in `domain::activation`, which reads a
 // policy rather than a timeout. The constant stays reachable from here because it is the default
 // this pass applies to a document that named none.
@@ -247,6 +249,7 @@ fn due(
     let since = match reason {
         SleepReason::Quiet => signals.last_active_at_ms,
         SleepReason::LivedLongEnough => signals.started_at_ms,
+        SleepReason::GroupPressure => return None,
     };
     let for_ms = now - since.unwrap_or(now);
     let late_ms = allowance_ms(policy.sleep_when)
@@ -440,6 +443,14 @@ fn waited_out(snapshot: &HostSnapshot, app_id: &AppId, now: i64) -> bool {
 /// that put nothing to sleep returns none whatever was due, since run again at once it would try
 /// the same apps against the same full disk.
 pub async fn apply_sleep(host: &std::sync::Arc<Host>) -> usize {
+    let remaining = sleep_due_apps(host).await;
+    if remaining == 0 {
+        pressure::reclaim_excess(host).await;
+    }
+    remaining
+}
+
+async fn sleep_due_apps(host: &std::sync::Arc<Host>) -> usize {
     let policies: BTreeMap<AppId, ActivationPolicy> = {
         let cache = host.cache.lock().await;
         cache
@@ -476,9 +487,17 @@ pub async fn apply_sleep(host: &std::sync::Arc<Host>) -> usize {
             due(policy, record, &signals, now).map(|due| (due, record.app_id.clone(), *policy))
         })
         .collect();
-    // A backoff lasts only while the app stays due: one asked for since its sleep did not happen
-    // is tried the next time it is quiet.
-    let still_due: BTreeSet<AppId> = letting_go.iter().map(|(_, app_id, _)| app_id.clone()).collect();
+    // Pressure can retry before the ordinary idle timeout. Its backoff must outlive a quiet pass.
+    let mut still_due: BTreeSet<AppId> = letting_go.iter().map(|(_, app_id, _)| app_id.clone()).collect();
+    if let Some(desired) = host.cache.lock().await.latest() {
+        still_due.extend(
+            desired
+                .instances
+                .iter()
+                .filter(|i| i.activation_group.is_some())
+                .map(|i| i.app_id.clone()),
+        );
+    }
     host.state
         .modify(|snapshot| {
             snapshot
