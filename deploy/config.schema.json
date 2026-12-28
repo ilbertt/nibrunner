@@ -5,6 +5,10 @@
   "description": "A host's `config.toml`. Each configured section names its required keys. The reader\nrejects unknown keys and accepts older metrics sections with outbound monitoring disabled.",
   "type": "object",
   "properties": {
+    "activation_groups": {
+      "description": "Admission wait policy for activation groups. Changing it requires `nibrunnerd start`.",
+      "$ref": "#/$defs/activation_groups"
+    },
     "artifacts": {
       "description": "Where the layers a document names come from.",
       "$ref": "#/$defs/artifacts"
@@ -85,6 +89,30 @@
       "enum": [
         "ext4",
         "xfs"
+      ]
+    },
+    "activation_groups": {
+      "type": "object",
+      "properties": {
+        "max_waiting_per_group": {
+          "description": "Maximum distinct apps waiting for capacity in each group.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "wait_timeout_ms": {
+          "description": "Milliseconds to wait for group capacity. Zero requests an immediate decision.",
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 4294967295,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "wait_timeout_ms",
+        "max_waiting_per_group"
       ]
     },
     "artifacts": {
