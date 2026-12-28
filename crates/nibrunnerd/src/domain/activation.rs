@@ -1,5 +1,6 @@
 pub(crate) mod eviction;
 pub(crate) mod groups;
+pub(crate) mod waiting;
 
 use protocol::{ActivationPolicy, InstanceState, SleepPolicy};
 

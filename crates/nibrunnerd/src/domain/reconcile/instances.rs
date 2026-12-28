@@ -159,6 +159,7 @@ pub async fn stop_instance(host: &Host, app_id: &AppId, reason: &str) -> bool {
             record.start_attempts = NO_START_ATTEMPTS;
         })
         .await;
+    host.state.waiting.notify();
     true
 }
 
@@ -1074,6 +1075,7 @@ async fn settle(
     if !updated {
         return;
     }
+    host.state.waiting.notify();
     if first_ready {
         crate::domain::startup::observed_ready(host.clone(), record.clone(), ready_at);
     }

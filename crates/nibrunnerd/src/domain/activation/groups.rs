@@ -99,6 +99,9 @@ pub(crate) async fn reserve(host: &Host, wanted: &DesiredInstance) -> Result<Gue
     if changed.has_changed().unwrap_or(true) {
         return Err(Denial::Changed);
     }
+    if !host.state.waiting.may_start(wanted) {
+        return Err(Denial::Full);
+    }
     check.room(&claimed, &statuses)?;
     Ok(host.state.guest_start(app))
 }

@@ -7,6 +7,7 @@ use protocol::{AppId, DesiredInstance, DesiredInstanceState, InstanceState};
 use tokio::sync::broadcast;
 use tracing::instrument::WithSubscriber;
 
+use crate::domain::activation::waiting::{self, Ticket};
 use crate::domain::health::is_within_grace_period;
 use crate::domain::health::probe::probe_instance;
 use crate::domain::metrics::start_capacity::Caller;
@@ -123,84 +124,125 @@ impl AppWaker {
     async fn boot(&self, wake: &InFlightWake) -> Outcome {
         let app_id = &wake.app_id;
         let started = Instant::now();
-        let transition = wake
-            .while_waited(async { Ok(self.host.state.transition(app_id).await) })
-            .await?;
-        if self
-            .host
-            .customer_volumes
-            .as_ref()
-            .is_some_and(|v| v.migrating(app_id))
-        {
-            return Err(WakeRefusal::Failed {
-                kind: WakeFailure::VolumeUnusable,
-                reason: "volume migration in progress".into(),
-            });
-        }
-        let wanted = {
-            let cache = self.host.cache.lock().await;
-            cache
-                .latest()
-                .and_then(|desired| {
-                    desired
-                        .instances
-                        .iter()
-                        .find(|instance| &instance.app_id == app_id)
+        let mut ticket: Option<Ticket> = None;
+        let mut deadline = None;
+        loop {
+            let transition = wake
+                .while_waited(async {
+                    if let Some(until) = deadline {
+                        return tokio::time::timeout_at(until, self.host.state.transition(app_id))
+                            .await
+                            .map_err(|_| waiting::expired());
+                    }
+                    Ok(self.host.state.transition(app_id).await)
                 })
-                .cloned()
-        };
-        let Some(wanted) = wanted else {
-            return Err(WakeRefusal::Failed {
-                kind: WakeFailure::NotNamed,
-                reason: "the control plane no longer names it".into(),
-            });
-        };
-        if wanted.desired_state == DesiredInstanceState::Stopped {
-            return Err(WakeRefusal::Failed {
-                kind: WakeFailure::NotOnRequest,
-                reason: format!("it is {}", wanted.desired_state.as_str()),
-            });
-        }
-        if !self.host.state.snapshot().await.isolated {
-            return Err(WakeRefusal::Failed {
-                kind: WakeFailure::NotIsolated,
-                reason: "the isolation ruleset is not applied".into(),
-            });
-        }
-        if wanted.desired_state == DesiredInstanceState::Running
-            || self.host.state.record(app_id).await.is_some_and(|record| {
-                record.deployment_id == wanted.deployment_id
-                    && record.kvm_entry_retries > 0
-                    && matches!(
-                        record.state,
-                        InstanceState::Pending | InstanceState::Starting | InstanceState::Failed
-                    )
-            })
-        {
-            drop(transition);
-            return wake.while_waited(self.hold(app_id, &wanted)).await;
-        }
-        if let Some(refusal) = self.refusal_for_room(app_id, &wanted.config.resources).await {
-            if let WakeRefusal::NoRoom { shortfall_mib } = &refusal {
-                let message = format!(
-                    "{app_id} could not be woken: its host is {shortfall_mib} MiB short of the memory it needs"
-                );
-                self.host
-                    .state
-                    .update_record(app_id, |record| {
-                        record.message = Some(protocol::StateMessage::new(message));
-                    })
-                    .await;
+                .await?;
+            if deadline.is_some_and(|until| tokio::time::Instant::now() >= until) {
+                return Err(waiting::expired());
             }
-            return Err(refusal);
+            if self
+                .host
+                .customer_volumes
+                .as_ref()
+                .is_some_and(|v| v.migrating(app_id))
+            {
+                return Err(WakeRefusal::Failed {
+                    kind: WakeFailure::VolumeUnusable,
+                    reason: "volume migration in progress".into(),
+                });
+            }
+            let (wanted, mut changed) = {
+                let cache = self.host.cache.lock().await;
+                let wanted = cache
+                    .latest()
+                    .and_then(|d| d.instances.iter().find(|i| i.app_id == *app_id))
+                    .cloned();
+                (wanted, cache.watch())
+            };
+            let Some(wanted) = wanted else {
+                return Err(WakeRefusal::Failed {
+                    kind: WakeFailure::NotNamed,
+                    reason: "the control plane no longer names it".into(),
+                });
+            };
+            if ticket.as_ref().is_some_and(|held| !held.current(&wanted)) {
+                return Err(WakeRefusal::Failed {
+                    kind: WakeFailure::Abandoned,
+                    reason: "the queued deployment or group changed".into(),
+                });
+            }
+            if wanted.desired_state == DesiredInstanceState::Stopped {
+                return Err(WakeRefusal::Failed {
+                    kind: WakeFailure::NotOnRequest,
+                    reason: format!("it is {}", wanted.desired_state.as_str()),
+                });
+            }
+            if !self.host.state.snapshot().await.isolated {
+                return Err(WakeRefusal::Failed {
+                    kind: WakeFailure::NotIsolated,
+                    reason: "the isolation ruleset is not applied".into(),
+                });
+            }
+            if wanted.desired_state == DesiredInstanceState::Running
+                || self.host.state.record(app_id).await.is_some_and(|record| {
+                    record.deployment_id == wanted.deployment_id
+                        && record.kvm_entry_retries > 0
+                        && matches!(
+                            record.state,
+                            InstanceState::Pending | InstanceState::Starting | InstanceState::Failed
+                        )
+                })
+            {
+                drop(transition);
+                return wake.while_waited(self.hold(app_id, &wanted)).await;
+            }
+            if let Some(refusal) = self.refusal_for_room(app_id, &wanted.config.resources).await {
+                if let WakeRefusal::NoRoom { shortfall_mib } = &refusal {
+                    let message = format!(
+                        "{app_id} could not be woken: its host is {shortfall_mib} MiB short of the memory it needs"
+                    );
+                    self.host
+                        .state
+                        .update_record(app_id, |record| {
+                            record.message = Some(protocol::StateMessage::new(message));
+                        })
+                        .await;
+                }
+                return Err(refusal);
+            }
+
+            wake.begin_restore()?;
+            let result = crate::domain::reconcile::instances::resume_instance(&self.host, &wanted).await;
+            wake.finish_restore();
+            drop(transition);
+            match result {
+                Err(
+                    refusal @ WakeRefusal::Failed {
+                        kind: WakeFailure::ActivationGroupFull,
+                        ..
+                    },
+                ) => {
+                    let (Some(settings), Some(group)) =
+                        (self.host.config.activation_groups, &wanted.activation_group)
+                    else {
+                        return Err(refusal);
+                    };
+                    if let Some(held) = ticket.as_mut() {
+                        wake.while_waited(held.changed(&mut changed)).await?;
+                    } else {
+                        let until =
+                            tokio::time::Instant::now() + Duration::from_millis(settings.wait_timeout_ms);
+                        ticket = Some(self.host.state.waiting.join(group, &wanted, settings, until)?);
+                        deadline = Some(until);
+                        // Recheck after subscribing so a release during the first attempt cannot be lost.
+                    }
+                }
+                outcome => {
+                    drop(ticket);
+                    return wake.while_waited(self.ready(app_id, started, outcome?)).await;
+                }
+            }
         }
-
-        wake.begin_restore()?;
-        let outcome = crate::domain::reconcile::instances::resume_instance(&self.host, &wanted).await?;
-        wake.finish_restore();
-        drop(transition);
-
-        wake.while_waited(self.ready(app_id, started, outcome)).await
     }
 
     async fn ready(&self, app_id: &AppId, started: Instant, outcome: WakeOutcome) -> Outcome {
