@@ -82,6 +82,8 @@ pub(crate) async fn reserve(host: &Host, wanted: &DesiredInstance) -> Result<Gue
                 check.pinned.insert(peer.app_id.clone());
             }
         }
+        // Subscribe under the cache lock so an old check cannot reinstate obsolete membership.
+        host.state.waiting.follow_members(wanted, &check.members);
         let id = id.clone();
         (check, cache.activation_gate(&id), cache.watch())
     };
