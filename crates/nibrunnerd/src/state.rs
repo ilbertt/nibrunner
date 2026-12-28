@@ -110,6 +110,7 @@ pub struct HostState {
     guest_operations: GuestOperations,
     guest_starts: GuestOperations,
     pub(crate) waiting: Arc<Waiters>,
+    pub(crate) exchanges: crate::domain::activation::groups::Exchanges,
 }
 
 impl HostState {
@@ -122,6 +123,7 @@ impl HostState {
             guest_operations: Arc::new(Mutex::new(BTreeMap::new())),
             guest_starts: Arc::new(Mutex::new(BTreeMap::new())),
             waiting: Arc::default(),
+            exchanges: Default::default(),
         })
     }
 
