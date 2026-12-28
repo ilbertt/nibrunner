@@ -329,6 +329,18 @@
     "name": "nibrunner_app_last_sleep_seconds"
   },
   {
+    "help": "Distinct app activations currently queued for activation group capacity, across all groups.",
+    "kind": "gauge",
+    "labels": [],
+    "name": "nibrunner_host_activation_queue_depth"
+  },
+  {
+    "help": "Time each queued app activation spent waiting for activation group capacity, including waits that timed out or were cancelled.",
+    "kind": "histogram",
+    "labels": [],
+    "name": "nibrunner_host_activation_capacity_wait_seconds"
+  },
+  {
     "help": "What this host runs, as labels on a 1.",
     "kind": "gauge",
     "labels": [

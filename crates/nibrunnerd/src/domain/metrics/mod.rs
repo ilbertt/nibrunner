@@ -1,3 +1,4 @@
+pub(crate) mod activation;
 pub mod conntrack;
 pub mod converge;
 pub(crate) mod egress;
@@ -33,6 +34,7 @@ pub struct HostMetrics {
     pub proxy: ProxyMetrics,
     pub(crate) guest_sockets: guest_sockets::GuestSocketMetrics,
     pub sleep_wake: SleepWakeMetrics,
+    pub(crate) activation: activation::ActivationMetrics,
     pub converge: ConvergeMetrics,
     pub passes: PassMetrics,
     pub health: HealthMetrics,
@@ -391,6 +393,7 @@ pub fn declared() -> Vec<&'static Metric> {
         proxy::DECLARED,
         guest_sockets::DECLARED,
         sleep_wake::DECLARED,
+        activation::DECLARED,
         passes::DECLARED,
         converge::DECLARED,
         health::DECLARED,
@@ -559,6 +562,7 @@ pub fn render(metrics: &HostMetrics, scrape: &Scrape<'_>) -> String {
     proxy::render(&mut page, &metrics.proxy, snapshot);
     guest_sockets::render(&mut page, &metrics.guest_sockets);
     sleep_wake::render(&mut page, &metrics.sleep_wake, snapshot);
+    activation::render(&mut page, &metrics.activation);
     passes::render(&mut page, report, &metrics.passes, snapshot);
     converge::render(&mut page, report, &metrics.converge, &snapshot.deploys, now_ms);
     health::render(&mut page, report, &metrics.health, snapshot);

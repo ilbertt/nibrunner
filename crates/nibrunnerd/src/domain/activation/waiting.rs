@@ -23,6 +23,8 @@ impl Request {
 }
 
 struct Entry {
+    admitted: bool,
+    wait: Option<crate::domain::metrics::activation::WaitGuard>,
     request: Request,
     callers: usize,
 }
@@ -47,10 +49,30 @@ type Lines = BTreeMap<ActivationGroupId, Line>;
 
 #[derive(Default)]
 pub(crate) struct Waiters {
+    metrics: std::sync::OnceLock<std::sync::Weak<crate::domain::metrics::HostMetrics>>,
     lines: Mutex<Lines>,
 }
 
 impl Waiters {
+    pub(crate) fn track(&self, metrics: &Arc<crate::domain::metrics::HostMetrics>) {
+        self.metrics.get_or_init(|| Arc::downgrade(metrics));
+    }
+
+    pub(crate) fn admitted(&self, wanted: &DesiredInstance) {
+        let Some(id) = &wanted.activation_group else {
+            return;
+        };
+        let mut lines = self.lines();
+        if let Some(head) = lines
+            .get_mut(id)
+            .and_then(|line| line.entries.front_mut())
+            .filter(|head| head.request.matches(wanted))
+        {
+            head.admitted = true;
+            head.wait.take();
+        }
+    }
+
     fn lines(&self) -> MutexGuard<'_, Lines> {
         self.lines.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -67,6 +89,7 @@ impl Waiters {
                 let apps: Vec<_> = line
                     .entries
                     .iter()
+                    .filter(|entry| !entry.admitted)
                     .filter(|entry| {
                         current.get(&entry.request.app).is_some_and(|wanted| {
                             wanted.activation_group.as_ref() == Some(group) && entry.request.matches(wanted)
@@ -138,7 +161,14 @@ impl Waiters {
                     reason: "the activation group queue is full".into(),
                 });
             }
+            let wait = self
+                .metrics
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|metrics| metrics.activation.waiting());
             line.entries.push_back(Entry {
+                admitted: false,
+                wait,
                 request: request.clone(),
                 callers: 1,
             });
@@ -305,6 +335,27 @@ mod tests {
         );
         tickets.clear();
         assert!(waiters.snapshot(&current).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_granted_request_leaves_the_report_and_metrics_before_readiness() {
+        let waiters = Arc::new(Waiters::default());
+        let metrics = Arc::new(crate::domain::metrics::HostMetrics::new());
+        waiters.track(&metrics);
+        let app = member("waiting");
+        let group = app.activation_group.as_ref().unwrap();
+        let settings = ActivationGroupsConfig {
+            wait_timeout_ms: 1000,
+            max_waiting_per_group: 1.try_into().unwrap(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let _first = waiters.join(group, &app, settings, deadline).unwrap();
+        let _joined = waiters.join(group, &app, settings, deadline).unwrap();
+        assert_eq!(metrics.activation.depth(), 1);
+        assert_eq!(waiters.snapshot(std::slice::from_ref(&app))[group].len(), 1);
+        waiters.admitted(&app);
+        assert!(waiters.snapshot(std::slice::from_ref(&app)).is_empty());
+        assert_eq!(metrics.activation.depth(), 0);
     }
 
     #[tokio::test(start_paused = true)]
