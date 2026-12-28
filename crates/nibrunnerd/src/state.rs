@@ -172,7 +172,8 @@ impl HostState {
         change(&mut *self.snapshot.write().await)
     }
 
-    pub async fn put_record(&self, record: InstanceRecord) {
+    pub async fn put_record(&self, mut record: InstanceRecord) {
+        record.clear_inactive_pending_reason();
         self.snapshot
             .write()
             .await
@@ -184,6 +185,7 @@ impl HostState {
         let mut snapshot = self.snapshot.write().await;
         if let Some(record) = snapshot.records.get_mut(app_id) {
             change(record);
+            record.clear_inactive_pending_reason();
         }
     }
 
@@ -267,7 +269,7 @@ pub fn merge_volume_reports(
 mod tests {
     use super::*;
     use crate::test_support::{app_id, instance_record, volume_id};
-    use protocol::{InstanceState, VolumeState};
+    use protocol::{InstanceState, PendingReason, VolumeState};
 
     #[test]
     fn nested_starts_are_tracked_separately_from_guest_activity_and_release_on_drop() {
@@ -326,6 +328,26 @@ mod tests {
         let record = state.record(&app_id()).await.unwrap();
         assert_eq!(record.state, InstanceState::Starting);
         assert!(record.stop_requested);
+    }
+
+    #[tokio::test]
+    async fn capacity_deferral_does_not_return_after_a_deployment_leaves_pending() {
+        let state = HostState::shared();
+        state
+            .put_record(instance_record(|record| {
+                record.state = InstanceState::Pending;
+                record.pending_reason = Some(PendingReason::ActivationGroupFull);
+            }))
+            .await;
+        assert!(state.record(&app_id()).await.unwrap().is_activation_deferred());
+
+        state
+            .update_record(&app_id(), |record| record.state = InstanceState::Starting)
+            .await;
+        state
+            .update_record(&app_id(), |record| record.state = InstanceState::Pending)
+            .await;
+        assert_eq!(state.record(&app_id()).await.unwrap().pending_reason, None);
     }
 
     #[tokio::test]

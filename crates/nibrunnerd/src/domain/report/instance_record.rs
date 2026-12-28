@@ -1,7 +1,7 @@
 use protocol::{
     AccessPolicy, AppHostname, AppId, DeploymentId, GuestPort, HealthCheck, HostPort, HttpPort,
-    InstanceResources, InstanceState, Ipv4Address, PortName, ReportedRestart, RestartPolicy, Sha256Digest,
-    StateMessage, Timestamp, VolumeId, DEFAULT_RESTART_POLICY,
+    InstanceResources, InstanceState, Ipv4Address, PendingReason, PortName, ReportedRestart, RestartPolicy,
+    Sha256Digest, StateMessage, Timestamp, VolumeId, DEFAULT_RESTART_POLICY,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,8 @@ pub struct InstanceRecord {
     pub guest_ipv4: Option<Ipv4Address>,
     pub layer_digests: Vec<Sha256Digest>,
     pub state: InstanceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reason: Option<PendingReason>,
     pub health: HealthTracker,
     pub health_check: HealthCheck,
     pub resources: InstanceResources,
@@ -119,6 +121,7 @@ impl InstanceRecord {
             guest_ipv4: fields.guest_ipv4,
             layer_digests: fields.layer_digests,
             state,
+            pending_reason: None,
             health,
             health_check: fields.health_check,
             resources: fields.resources,
@@ -141,6 +144,7 @@ impl InstanceRecord {
 
     pub fn adopt(&mut self, fields: RecordFields) {
         if self.deployment_id != fields.deployment_id {
+            self.pending_reason = None;
             self.last_start_failure = None;
             self.kvm_entry_retries = 0;
             self.validated_at = None;
@@ -167,6 +171,24 @@ impl InstanceRecord {
 
     pub(crate) fn pending_kvm_retry(&self) -> bool {
         self.state == InstanceState::Pending && self.kvm_entry_retries > 0
+    }
+
+    pub fn is_activation_deferred(&self) -> bool {
+        self.pending_reason == Some(PendingReason::ActivationGroupFull)
+            && self.state == InstanceState::Pending
+            && self.desired_running
+            && !self.stop_requested
+            && self.started_at.is_none()
+            && self.start_attempts == NO_START_ATTEMPTS
+            && self.kvm_entry_retries == 0
+            && self.last_start_failure.is_none()
+            && self.message.is_none()
+    }
+
+    pub(crate) fn clear_inactive_pending_reason(&mut self) {
+        if !self.is_activation_deferred() {
+            self.pending_reason = None;
+        }
     }
 
     pub fn is_idle(&self) -> bool {
@@ -232,6 +254,25 @@ mod tests {
     }
 
     #[test]
+    fn capacity_deferral_survives_reload_until_the_deployment_changes() {
+        let record = instance_record(|record| {
+            record.state = InstanceState::Pending;
+            record.pending_reason = Some(PendingReason::ActivationGroupFull);
+        });
+        let written = serde_json::to_string(&record).unwrap();
+        let mut reloaded: InstanceRecord = serde_json::from_str(&written).unwrap();
+
+        reloaded.adopt(record_fields());
+        assert!(reloaded.is_activation_deferred());
+
+        let mut replacement = record_fields();
+        replacement.deployment_id = redeployed().deployment_id;
+        reloaded.adopt(replacement);
+        assert_eq!(reloaded.pending_reason, None);
+        assert!(!reloaded.is_activation_deferred());
+    }
+
+    #[test]
     fn public_records_write_their_policy_and_missing_or_null_access_is_invalid() {
         let record = instance_record(|_| {});
         let mut value = serde_json::to_value(&record).unwrap();
@@ -269,6 +310,7 @@ mod tests {
         object.remove("restartPolicy");
         let records = read_instance_records(Some(serde_json::Value::Array(vec![written])));
         assert_eq!(records.len(), 1);
+        assert_eq!(records[0].pending_reason, None);
         assert_eq!(records[0].start_attempts, NO_START_ATTEMPTS);
         assert_eq!(records[0].restart_policy, DEFAULT_RESTART_POLICY);
         assert_eq!(records[0].validated_at, None);

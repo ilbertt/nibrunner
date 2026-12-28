@@ -634,6 +634,14 @@ pub struct ReportedRestart {
     pub restart: TenantRestart,
 }
 
+/// Why a deployment is waiting before its first boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum PendingReason {
+    ActivationGroupFull,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -641,6 +649,8 @@ pub struct ReportedInstance {
     pub app_id: AppId,
     pub deployment_id: DeploymentId,
     pub state: InstanceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reason: Option<PendingReason>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[cfg_attr(
         feature = "schema",
