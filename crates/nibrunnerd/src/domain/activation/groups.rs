@@ -5,6 +5,60 @@ use crate::host::Host;
 use crate::state::GuestActivity;
 use protocol::{AppId, DesiredInstance, DesiredInstanceState};
 
+#[derive(Default)]
+pub(crate) struct Exchanges {
+    groups: std::sync::Mutex<BTreeSet<protocol::ActivationGroupId>>,
+}
+
+impl Exchanges {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<protocol::ActivationGroupId>> {
+        self.groups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn holds(&self, wanted: &DesiredInstance) -> bool {
+        wanted
+            .activation_group
+            .as_ref()
+            .is_some_and(|group| self.lock().contains(group))
+    }
+}
+
+pub(crate) struct Exchange<'a> {
+    host: &'a Host,
+    group: protocol::ActivationGroupId,
+    victim: AppId,
+}
+
+impl<'a> Exchange<'a> {
+    pub(crate) async fn claim(
+        host: &'a Host,
+        group: &protocol::ActivationGroupId,
+        victim: &AppId,
+        revision: &tokio::sync::watch::Receiver<u64>,
+    ) -> Option<Self> {
+        let gate = host.cache.lock().await.activation_gate(group);
+        let _admission = gate.lock().await;
+        let _cache = host.cache.lock().await;
+        if revision.has_changed().unwrap_or(true) || !host.state.exchanges.lock().insert(group.clone()) {
+            return None;
+        }
+        Some(Self {
+            host,
+            group: group.clone(),
+            victim: victim.clone(),
+        })
+    }
+}
+
+impl Drop for Exchange<'_> {
+    fn drop(&mut self) {
+        self.host.state.exchanges.lock().remove(&self.group);
+        self.host.state.waiting.notify(&self.victim);
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub(crate) enum Denial {
     #[error("the activation group has no free place")]
@@ -101,7 +155,7 @@ pub(crate) async fn reserve(host: &Host, wanted: &DesiredInstance) -> Result<Gue
     if changed.has_changed().unwrap_or(true) {
         return Err(Denial::Changed);
     }
-    if !host.state.waiting.may_start(wanted) {
+    if host.state.exchanges.holds(wanted) || !host.state.waiting.may_start(wanted) {
         return Err(Denial::Full);
     }
     check.room(&claimed, &statuses)?;
@@ -132,6 +186,32 @@ mod tests {
             );
             d.instances = members.iter().map(|member| (*member).clone()).collect();
         }));
+    }
+
+    #[tokio::test]
+    async fn an_exchange_owns_the_released_place_until_its_successor_is_reserved() {
+        let host = test_host().await;
+        let (victim, incoming, competitor) = (member("a"), member("b"), member("c"));
+        configure(&host, 1, &[&victim, &incoming, &competitor]).await;
+        let revision = host.cache.lock().await.watch();
+        let id = incoming.activation_group.as_ref().unwrap();
+        let switching = Exchange::claim(&host, id, &victim.app_id, &revision)
+            .await
+            .unwrap();
+        assert!(Exchange::claim(&host, id, &victim.app_id, &revision)
+            .await
+            .is_none());
+        assert_eq!(reserve(&host, &competitor).await.err(), Some(Denial::Full));
+        let successor = host.state.guest_start(&incoming.app_id);
+        drop(switching);
+        assert_eq!(reserve(&host, &competitor).await.err(), Some(Denial::Full));
+        drop(successor);
+        assert!(reserve(&host, &competitor).await.is_ok());
+
+        configure(&host, 2, &[&victim, &incoming, &competitor]).await;
+        assert!(Exchange::claim(&host, id, &victim.app_id, &revision)
+            .await
+            .is_none());
     }
 
     #[tokio::test]
