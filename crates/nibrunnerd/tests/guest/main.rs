@@ -16,6 +16,8 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 #[cfg(target_os = "linux")]
+mod activation_groups;
+#[cfg(target_os = "linux")]
 mod cron;
 #[cfg(target_os = "linux")]
 mod customer_writer;
