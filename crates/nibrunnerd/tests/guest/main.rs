@@ -58,3 +58,23 @@ pub async fn host_with(edit: impl FnOnce(&mut nibrunnerd::config::HostConfig)) -
         "NIBRUNNER_INTEGRATION=1 requires a guest image and tenant: run `just guest-image`, then `just integration-guest`",
     ))
 }
+
+#[cfg(target_os = "linux")]
+async fn until_http_status(host: &RunningHost, hostname: &str, headers: &[(&str, &str)], status: u16) {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answer = host
+                .get_at_with_headers(host.proxy_address(), hostname, "/", headers)
+                .await
+                .expect("the proxy answers");
+            if answer.status == status {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the desired route and policy reach the proxy");
+}

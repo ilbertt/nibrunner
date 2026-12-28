@@ -144,6 +144,10 @@ enabled = false
     host.deploy(&[app.clone(), neighbour.clone()]).await;
     host.until_state(&app.app_id, InstanceState::Running).await;
     host.until_state(&neighbour.app_id, InstanceState::Running).await;
+    // The guest can pass readiness before the HTTP worker receives its routes.
+    for tenant in [&app, &neighbour] {
+        crate::until_http_status(&host, &tenant.hostname, &[], 200).await;
+    }
     assert_eq!(
         host.get(&app, "/write?path=before&body=from-shared")
             .await

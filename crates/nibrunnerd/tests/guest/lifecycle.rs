@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use protocol::{DesiredInstanceState, DesiredPresence, InstanceState, VolumeState};
 
+use crate::until_http_status;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vmm_memory_fault_recovers_even_when_the_app_allows_no_restarts() {
     use nibrunnerd::adapters::vm::process::VmProcesses;
@@ -54,28 +56,6 @@ async fn a_vmm_memory_fault_recovers_even_when_the_app_allows_no_restarts() {
 
 // Docker's official BusyBox 1.37.0-musl index; the digest fixes both the image and its platform selection.
 const BUSYBOX_INDEX: &str = "5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092";
-
-async fn until_http_status(
-    host: &nibrunnerd::test_support::machine::RunningHost,
-    hostname: &str,
-    headers: &[(&str, &str)],
-    status: u16,
-) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let answer = host
-                .get_at_with_headers(host.proxy_address(), hostname, "/", headers)
-                .await
-                .expect("the proxy answers");
-            if answer.status == status {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the desired policy reaches the proxy");
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn jwt_policy_updates_keep_the_vm_and_denied_requests_never_wake_it() {
