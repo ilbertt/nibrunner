@@ -163,6 +163,19 @@ impl AppActivator {
                     } => {
                         tracing::debug!(%app_id, reason, "forwarding to an app whose health check is unmet");
                     }
+                    WakeRefusal::Failed {
+                        kind: WakeFailure::GroupTimeout | WakeFailure::GroupQueueFull,
+                        ..
+                    } => {
+                        let mut response = say(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "This app is waiting for capacity. Please retry.\n",
+                        );
+                        response
+                            .headers_mut()
+                            .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+                        return (response, Answer::WouldNotStart);
+                    }
                     WakeRefusal::Failed { reason, .. } => {
                         tracing::warn!(%app_id, reason, "a request could not be given an app");
                         return (app_would_not_start(), Answer::WouldNotStart);
@@ -458,6 +471,30 @@ mod tests {
 
         assert_eq!(get(host_port).await.status(), 200);
         assert_eq!(waker.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_full_group_queue_asks_the_caller_to_retry() {
+        for kind in [WakeFailure::GroupTimeout, WakeFailure::GroupQueueFull] {
+            let state = HostState::shared();
+            state
+                .put_record(instance_record(|record| {
+                    record.on_request = true;
+                    record.state = InstanceState::Idle;
+                }))
+                .await;
+            let activator = AppActivator::new(
+                state,
+                CountingWaker::refusing(WakeRefusal::Failed {
+                    kind,
+                    reason: "capacity".into(),
+                }),
+                Arc::default(),
+            );
+            let response = get(serving(&activator, &app_id()).await).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "1");
+        }
     }
 
     #[tokio::test]

@@ -216,7 +216,7 @@ const WAKE_OUTCOMES: [WakeOutcome; 3] = [
     WakeOutcome::ColdBoot,
     WakeOutcome::AlreadyRunning,
 ];
-const REFUSALS: [&str; 11] = [
+const REFUSALS: [&str; 13] = [
     "no_room",
     "host_starting",
     "not_named",
@@ -225,6 +225,8 @@ const REFUSALS: [&str; 11] = [
     "volume_unusable",
     crate::ports::WakeFailure::StartBusy.as_str(),
     crate::ports::WakeFailure::ActivationGroupFull.as_str(),
+    crate::ports::WakeFailure::GroupTimeout.as_str(),
+    crate::ports::WakeFailure::GroupQueueFull.as_str(),
     "would_not_start",
     "never_answered",
     "abandoned",
@@ -729,6 +731,8 @@ mod tests {
             WakeFailure::VolumeUnusable,
             WakeFailure::StartBusy,
             WakeFailure::ActivationGroupFull,
+            WakeFailure::GroupTimeout,
+            WakeFailure::GroupQueueFull,
             WakeFailure::WouldNotStart,
             WakeFailure::NeverAnswered,
             WakeFailure::Abandoned,
