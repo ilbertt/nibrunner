@@ -12,6 +12,8 @@ pub const CONFIG_FILE_VARIABLE: &str = "NIBRUNNER_CONFIG";
 const MAX_STORAGE_PREFIX_BYTES: usize = 512;
 const MEBIBYTES_PER_GIBIBYTE: u64 = 1024;
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
+// Keep even the largest configured wait safe to add to a monotonic clock reading.
+const MAX_ACTIVATION_GROUP_WAIT_TIMEOUT_MS: u64 = u32::MAX as u64;
 
 /// Where ZeroFS serves its own scrape page, on loopback. It is a constant rather than a key
 /// because it is nibrun's, and `nibrunnerd install` renders it into ZeroFS's config — but a host
@@ -214,6 +216,18 @@ pub struct CronConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "activation_groups")]
+pub struct ActivationGroupsConfig {
+    /// Milliseconds to wait for group capacity. Zero requests an immediate decision.
+    #[schemars(range(min = 0, max = MAX_ACTIVATION_GROUP_WAIT_TIMEOUT_MS))]
+    pub wait_timeout_ms: u64,
+    /// Maximum distinct apps waiting for capacity in each group.
+    #[schemars(range(max = u32::MAX))]
+    pub max_waiting_per_group: std::num::NonZeroU32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StorageFilesystem {
     Ext4,
@@ -245,6 +259,7 @@ pub struct HostConfig {
     /// nothing holds a copy of it.
     pub max_apps: u32,
     pub cron: CronConfig,
+    pub activation_groups: Option<ActivationGroupsConfig>,
     pub host_storage: Option<HostStorage>,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
@@ -346,6 +361,9 @@ mod file {
         pub(super) max_concurrent_vm_starts: Option<std::num::NonZeroU16>,
         /// Cron registration and scheduling policy for every app on this host.
         pub(super) cron: Option<Cron>,
+        /// Admission wait policy for activation groups. Changing it requires `nibrunnerd start`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(super) activation_groups: Option<super::ActivationGroupsConfig>,
         /// Explicitly managed whole-device storage for snapshots and ZeroFS caches. Absent leaves
         /// mounting to the operator. Devices without filesystem signatures are initialized,
         /// discarding any unrecognized raw contents.
@@ -719,6 +737,15 @@ impl HostConfig {
                 .parse()
                 .map_err(|_| ConfigError::invalid("cron.time_zone", "an IANA time zone"))?,
         };
+        let activation_groups = document.activation_groups;
+        if activation_groups
+            .is_some_and(|groups| groups.wait_timeout_ms > MAX_ACTIVATION_GROUP_WAIT_TIMEOUT_MS)
+        {
+            return Err(ConfigError::invalid(
+                "activation_groups.wait_timeout_ms",
+                format_args!("at most {MAX_ACTIVATION_GROUP_WAIT_TIMEOUT_MS} milliseconds"),
+            ));
+        }
         let paths = required("paths", document.paths.as_ref())?;
         let state_dir = absolute(
             "paths.state_dir",
@@ -804,6 +831,7 @@ impl HostConfig {
             )?,
             max_apps,
             cron,
+            activation_groups,
             host_storage: document
                 .host_storage
                 .as_ref()
@@ -896,6 +924,7 @@ impl HostConfig {
         Self {
             host_storage: None,
             max_apps: 1000,
+            activation_groups: None,
             cron: CronConfig {
                 max_jobs_per_app: 10,
                 time_zone: chrono_tz::UTC,
@@ -939,6 +968,10 @@ impl HostConfig {
                 filesystem: StorageFilesystem::Xfs,
             }),
             max_apps: 1000,
+            activation_groups: Some(ActivationGroupsConfig {
+                wait_timeout_ms: 10_000,
+                max_waiting_per_group: std::num::NonZeroU32::new(32).expect("a positive queue limit"),
+            }),
             cron: CronConfig {
                 max_jobs_per_app: 10,
                 time_zone: chrono_tz::UTC,
@@ -1041,6 +1074,7 @@ impl HostConfig {
                 filesystem: Some(storage.filesystem),
             }),
             max_apps: Some(self.max_apps),
+            activation_groups: self.activation_groups,
             cron: Some(file::Cron {
                 max_jobs_per_app: Some(self.cron.max_jobs_per_app),
                 time_zone: Some(self.cron.time_zone.to_string()),
@@ -1891,6 +1925,59 @@ denied_addresses_v6 = []
         ] {
             assert!(HostConfig::from_toml(&invalid).is_err());
             assert!(!validator.is_valid(&json(&invalid)), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn activation_groups_are_optional_and_both_settings_round_trip() {
+        let original = HostConfig::starter(10).to_toml();
+        let validator = jsonschema::validator_for(&HostConfig::schema().to_value()).unwrap();
+        let json = |text: &str| serde_json::to_value(toml::from_str::<toml::Value>(text).unwrap()).unwrap();
+        assert!(parsed(&original).activation_groups.is_none());
+        assert!(validator.is_valid(&json(&original)));
+
+        for (wait_timeout_ms, max_waiting_per_group) in [
+            (0, 1),
+            (10_000, 32),
+            (MAX_ACTIVATION_GROUP_WAIT_TIMEOUT_MS, u32::MAX),
+        ] {
+            let document = format!(
+                "{original}\n[activation_groups]\nwait_timeout_ms = {wait_timeout_ms}\nmax_waiting_per_group = {max_waiting_per_group}\n"
+            );
+            let config = parsed(&document);
+            assert_eq!(
+                config.activation_groups,
+                Some(ActivationGroupsConfig {
+                    wait_timeout_ms,
+                    max_waiting_per_group: std::num::NonZeroU32::new(max_waiting_per_group).unwrap(),
+                })
+            );
+            assert_eq!(parsed(&config.to_toml()), config);
+            assert!(validator.is_valid(&json(&document)));
+        }
+    }
+
+    #[test]
+    fn activation_groups_refuse_missing_unknown_and_out_of_range_settings() {
+        let original = HostConfig::starter(10).to_toml();
+        let validator = jsonschema::validator_for(&HostConfig::schema().to_value()).unwrap();
+        let overlong = MAX_ACTIVATION_GROUP_WAIT_TIMEOUT_MS + 1;
+        for settings in [
+            "wait_timeout_ms = 10000".to_string(),
+            "max_waiting_per_group = 32".to_string(),
+            "wait_timeout_ms = 10000\nmax_waiting_per_group = 32\nunknown = 1".to_string(),
+            "wait_timeout_ms = -1\nmax_waiting_per_group = 32".to_string(),
+            format!("wait_timeout_ms = {overlong}\nmax_waiting_per_group = 32"),
+            "wait_timeout_ms = 10000\nmax_waiting_per_group = 0".to_string(),
+            format!(
+                "wait_timeout_ms = 10000\nmax_waiting_per_group = {}",
+                u64::from(u32::MAX) + 1
+            ),
+        ] {
+            let document = format!("{original}\n[activation_groups]\n{settings}\n");
+            assert!(HostConfig::from_toml(&document).is_err(), "{settings}");
+            let json = serde_json::to_value(toml::from_str::<toml::Value>(&document).unwrap()).unwrap();
+            assert!(!validator.is_valid(&json), "{settings}");
         }
     }
 
