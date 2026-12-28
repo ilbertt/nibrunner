@@ -20,9 +20,9 @@ use crate::adapters::proxy::jwt::{JwtVerifier, PolicyError};
 use crate::adapters::proxy::pem;
 use crate::domain::report::routes::RouteTarget;
 
-use super::concurrency::Permit;
+use super::forward::ForwardedRequest;
 pub use super::suspension::RouterSuspensionLease;
-use super::suspension::{Activity, Admission, RequestActivity};
+use super::suspension::{Activity, Admission};
 
 const LOOPBACK: &str = "127.0.0.1";
 
@@ -115,7 +115,7 @@ pub struct Arrival {
 enum Disposition {
     Refused(StatusCode, &'static str),
     Limited,
-    Forward(RequestActivity, Option<Permit>),
+    Forward(ForwardedRequest),
 }
 
 pub struct Router {
@@ -323,8 +323,10 @@ impl Router {
                     .transpose();
                 match permit {
                     Err(()) => Disposition::Limited,
-                    Ok(permit) => match self.activity.admit(&route) {
-                        Admission::Admitted(activity) => Disposition::Forward(activity, permit),
+                    Ok(permit) => match self.activity.admit(&route, &self.metrics.proxy) {
+                        Admission::Admitted(activity, open) => {
+                            Disposition::Forward(ForwardedRequest::new(open, permit, Some(activity)))
+                        }
                         Admission::Suspended(mut suspended) => {
                             drop(current_routes);
                             drop(routes);
@@ -359,13 +361,8 @@ impl Router {
                 self.metrics.proxy.app_refused(&route.app_id);
                 (response, Outcome::Refused)
             }
-            Disposition::Forward(activity, permit) => {
+            Disposition::Forward(open) => {
                 note_the_hop(request.headers_mut(), arrival.peer, arrival.secure, &hostname);
-                let open = super::forward::ForwardedRequest::new(
-                    self.metrics.proxy.open(&route.app_id),
-                    permit,
-                    Some(activity),
-                );
                 let upstream = self.upstreams.to(&route.app_id).await;
                 let response = forward(&upstream, request, LOOPBACK, route.host_port.get(), true, open).await;
                 let reached = response.extensions().get::<Unreachable>().is_none();

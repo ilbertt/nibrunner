@@ -296,6 +296,24 @@ impl ProxyMetrics {
         }
     }
 
+    pub async fn wait_until_idle(&self, app_id: &AppId) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let open = self
+                .apps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(app_id)
+                .is_some_and(|app| app.open != 0);
+            if !open {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     pub fn open_requests_for(&self, app_id: &AppId) -> u64 {
         self.of(app_id).open
     }
@@ -369,6 +387,7 @@ impl ProxyMetrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(app_id);
+        self.changed.notify_waiters();
     }
 
     pub fn of(&self, app_id: &AppId) -> AppProxy {
@@ -634,6 +653,28 @@ mod tests {
         drop(open);
         metrics.worker_samples(vec![worker.snapshot()]);
         assert!(metrics.open_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_idle_wait_ends_after_the_last_local_request_for_that_app() {
+        let metrics = ProxyMetrics::default();
+        let worker = ProxyMetrics::default();
+        let app = app_id();
+        let other = AppId::parse("another-app").unwrap();
+        let _remote = worker.open(&app);
+        metrics.worker_samples(vec![worker.snapshot()]);
+        let _unrelated = metrics.open(&other);
+        assert!(futures::poll!(Box::pin(metrics.wait_until_idle(&app))).is_ready());
+
+        let first = metrics.open(&app);
+        let second = metrics.open(&app);
+        let idle = metrics.wait_until_idle(&app);
+        tokio::pin!(idle);
+        assert!(futures::poll!(idle.as_mut()).is_pending());
+        drop(first);
+        assert!(futures::poll!(idle.as_mut()).is_pending());
+        drop(second);
+        assert!(futures::poll!(idle.as_mut()).is_ready());
     }
 
     #[test]

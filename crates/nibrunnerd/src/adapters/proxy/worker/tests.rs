@@ -56,7 +56,9 @@ async fn a_replacement_accepts_requests_while_the_old_worker_finishes_its_respon
     tokio::time::timeout(Duration::from_secs(10), async {
         crate::install_crypto_provider();
         let directory = tempfile::tempdir().unwrap();
-        let (old, old_worker) = worker(directory.path(), "old").await;
+        let config = http_worker::configuration(directory.path(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let proxy = process::DetachedHttpProxy::new(&config, "/unused".into());
+        let (old, old_worker) = worker(directory.path(), "worker-old").await;
         let old_guest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         route(&old, old_guest.local_addr().unwrap().port()).await;
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -90,29 +92,44 @@ async fn a_replacement_accepts_requests_while_the_old_worker_finishes_its_respon
         );
 
         let shared = old.listener().await.unwrap();
-        let (replacement, new_worker) = worker(directory.path(), "replacement").await;
+        let (replacement, new_worker) = worker(directory.path(), "worker-replacement").await;
         let new_guest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         route(&replacement, new_guest.local_addr().unwrap().port()).await;
         replacement.attach(shared).await.unwrap();
         old.drain().await.unwrap();
+        let (finish_new, new_finished) = oneshot::channel();
         let new_guest = tokio::spawn(async move {
             let (mut stream, _) = new_guest.accept().await.unwrap();
             headers(&mut stream).await;
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nn")
                 .await
                 .unwrap();
+            new_finished.await.unwrap();
+            stream.write_all(b"ew").await.unwrap();
         });
         let mut next = request(address).await;
         assert!(headers(&mut next).await.starts_with("HTTP/1.1 200"));
+        let mut first = [0; 1];
+        next.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"n");
+        assert!(!old_worker.is_finished());
+
+        let app = app_id();
+        let idle = proxy.wait_until_idle(&app);
+        tokio::pin!(idle);
+        let still_busy = Duration::from_millis(25);
+        assert!(tokio::time::timeout(still_busy, idle.as_mut()).await.is_err());
+        finish_new.send(()).unwrap();
         let mut body = Vec::new();
         next.read_to_end(&mut body).await.unwrap();
-        assert_eq!(body, b"new");
-        assert!(!old_worker.is_finished());
+        assert_eq!(body, b"ew");
+        assert!(tokio::time::timeout(still_busy, idle.as_mut()).await.is_err());
         finish.send(()).unwrap();
         let mut tail = Vec::new();
         existing.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, b"after");
+        idle.await.unwrap();
         old_worker.await.unwrap().unwrap();
         replacement.drain().await.unwrap();
         new_worker.await.unwrap().unwrap();

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use futures::future::try_join_all;
 use protocol::AppId;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OnceCell, RwLock, RwLockReadGuard};
@@ -252,6 +253,15 @@ impl DetachedHttpProxy {
             leases,
             _handoff: handoff,
         }))
+    }
+
+    pub async fn wait_until_idle(&self, app_id: &AppId) -> io::Result<()> {
+        let workers = self.workers().await?;
+        try_join_all(workers.into_iter().map(|(path, worker)| async move {
+            allow_worker_exit(&path, worker.wait_until_idle(app_id).await).await
+        }))
+        .await?;
+        Ok(())
     }
 
     pub async fn metrics(&self) -> io::Result<Vec<ProxySnapshot>> {
