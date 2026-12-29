@@ -51,7 +51,7 @@ Set [`access`](/docs/reference/desired#desiredinstance-access) on the existing i
 
 These values follow Cloudflare's
 [application-token validation instructions](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
-The host fetches keys in the background; [JWKS refresh and expiry](/docs/guides/access#use-a-jwks-endpoint)
+The host fetches keys in the background; [JWKS refresh and expiry](/docs/guides/access/jwt#use-a-jwks-endpoint)
 also apply here. Requests receive `503` until keys are available.
 
 <Callout title="Who can enter">

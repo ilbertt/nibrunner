@@ -21,8 +21,10 @@ An app's allocated HTTP host port is internal: only connections to it over loopb
 guest. External HTTP requests must use the hostname proxy. Explicitly exposed raw ports are
 separate and do not pass through the HTTP proxy.
 
-To require a signed token before an HTTP request can reach or wake the app, add an
-[access policy](/docs/guides/access).
+Every instance must declare [`access`](/docs/reference/desired#desiredinstance-access).
+Use `"access": { "kind": "public" }` to allow unauthenticated requests. To check credentials
+before a request can reach or wake the app, configure [HTTP Basic](/docs/guides/access/http-basic)
+for a username and password or [JWT](/docs/guides/access/jwt) for signed tokens.
 
 ## Behind an edge
 

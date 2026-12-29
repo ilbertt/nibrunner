@@ -1,63 +1,13 @@
 ---
-title: Access policies
-description: Require HTTP Basic authentication or a signed JWT before a request can reach or wake an app.
+title: JWT
+description: Require a signed JSON Web Token before an HTTP request can reach or wake an app.
 ---
 
-Every instance must declare [`access`](/docs/reference/desired#desiredinstance-access).
-The proxy checks requests on all platform and custom hostnames, including WebSocket handshakes.
-Rejected requests never reach or wake the app. For a public app:
-
-```json
-"access": { "kind": "public" }
-```
-
-## Require a username and password
-
-1. Run Apache `htpasswd` and enter a unique password at the prompt:
-
-```sh
-htpasswd -nBC 10 alice
-```
-
-2. Set `access` on the instance in `desired.json`. Replace the placeholder with everything
-   after `alice:` in the output.
-
-```json
-"access": {
-  "kind": "basic",
-  "username": "alice",
-  "passwordHash": "<bcrypt hash>"
-}
-```
-
-3. Open the app over [HTTPS](/docs/guides/https) or let `curl` prompt for the password:
-
-```sh
-curl --user alice https://app.example.com/
-```
-
-| Setting | Meaning |
-| --- | --- |
-| [`username`](/docs/reference/desired#basic-username) | One nonblank, case-sensitive username per app, up to 255 UTF-8 bytes. Colons and control characters are reserved. |
-| [`passwordHash`](/docs/reference/desired#basic-passwordHash) | A bcrypt hash (`$2y$` or `$2b$`) with cost 10 through 12. Use a password of 1–72 UTF-8 bytes without control characters. |
-
-Missing or incorrect credentials receive `401` with a `WWW-Authenticate: Basic` challenge.
-Browsers use this challenge to prompt for credentials. The proxy removes `Authorization`
-before forwarding the request. To rotate the password, generate a new hash and replace
-`passwordHash`.
-
-The proxy runs up to four bcrypt checks at a time. When all four are busy, a request
-that needs another check receives `503`. Repeated requests with the same verified
-credentials can still pass. Changing the username or hash clears that app’s cached result.
-
-<Callout title="Use HTTPS">
-  Basic authentication sends a reusable password on every request. Base64 provides no
-  encryption. Use TLS and keep the password out of `desired.json`.
-</Callout>
+Your identity service handles login and issues tokens. nibrunner verifies each request
+on every platform and custom hostname, including WebSocket handshakes. For a Cloudflare
+setup, follow the [Cloudflare Access guide](/docs/guides/cloudflare-access).
 
 ## Require a signed JWT
-
-For a Cloudflare setup, follow the [Cloudflare Access guide](/docs/guides/cloudflare-access).
 
 1. Configure your identity service or access proxy to issue signed JWTs for the app's audience.
 2. Add [`access`](/docs/reference/desired#desiredinstance-access) to the instance in `desired.json`:
@@ -83,12 +33,8 @@ For a Cloudflare setup, follow the [Cloudflare Access guide](/docs/guides/cloudf
 | [`audiences`](/docs/reference/desired#jwt-audiences) | At least one of these values must match the token's `aud` claim. |
 | [`publicKeys`](/docs/reference/desired#jwt-publicKeys) | One to eight PEM public keys, or `{ "url": "https://…" }` for a JWKS endpoint. |
 
-A missing or invalid token receives `403`.
+A missing or invalid token receives `403` without contacting or waking the app.
 Tokens must contain `iss`, `aud` and an unexpired `exp`. A supplied `nbf` must have passed.
-
-The issuer decides who receives tokens for the app. Your access proxy or client handles login
-and supplies the configured header. nibrunner verifies the token on each HTTP request, including
-the request that opens a WebSocket connection.
 
 ## Use a JWKS endpoint
 
@@ -98,8 +44,8 @@ To follow the issuer's signing-key rotation, replace the PEM array with its HTTP
 "publicKeys": { "url": "https://identity.example.com/.well-known/jwks.json" }
 ```
 
-Tokens must include a `kid`
-that matches a signing key in the fetched set. A missing or unknown `kid` receives `403`.
+Tokens must include a `kid` that matches a signing key in the fetched set. A missing or
+unknown `kid` receives `403`.
 
 The host fetches keys in the background when the endpoint is configured, then every five minutes.
 Failed fetches retry every 30 seconds. Previously fetched keys remain usable for at most 15
@@ -126,10 +72,6 @@ old and new public keys together, switch the issuer to the new signing key, then
 public key when its tokens no longer need to be accepted.
 
 ## Upgrade existing documents
-
-Upgrade the host before publishing `basic` policies. Before downgrading to a version
-without Basic authentication, change those policies to a supported kind and wait for
-the host to apply the change.
 
 Before upgrading, replace private JWKS URLs with a public HTTPS key endpoint or supply the issuer’s
 public keys as PEMs. Hosts that previously used an outbound proxy need direct access to the endpoint.
