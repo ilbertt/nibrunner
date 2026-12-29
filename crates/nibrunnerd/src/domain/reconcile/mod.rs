@@ -1323,6 +1323,8 @@ mod tests {
         for access in [
             protocol::AccessPolicy::Jwt(first),
             protocol::AccessPolicy::Jwt(policy),
+            crate::test_support::basic::policy(crate::test_support::basic::FIRST),
+            crate::test_support::basic::policy(crate::test_support::basic::SECOND),
             protocol::AccessPolicy::Public,
         ] {
             let desired = desired_state(|state| {

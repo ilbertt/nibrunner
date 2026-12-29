@@ -5,26 +5,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::body::Incoming;
+use hyper::header::{HeaderValue, AUTHORIZATION, WWW_AUTHENTICATE};
 use hyper::{Request, Response, StatusCode};
 use protocol::{AccessPolicy, AppId, DeploymentId, HostPort};
 
 use crate::domain::metrics::{HostMetrics, Outcome};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 use crate::adapters::proxy::forward::{
     forward, hostname_of, note_the_hop, say, ProxyBody, Unreachable, Upstreams,
 };
 use crate::adapters::proxy::http_log::{HttpRequestLog, HttpRequestRecord};
 use crate::adapters::proxy::jwks::{self, JwksCache};
-use crate::adapters::proxy::jwt::{JwtVerifier, PolicyError};
+use crate::adapters::proxy::jwt::JwtVerifier;
 use crate::adapters::proxy::pem;
 use crate::domain::report::routes::RouteTarget;
 
+use super::basic::BasicVerifier;
 use super::forward::ForwardedRequest;
 pub use super::suspension::RouterSuspensionLease;
 use super::suspension::{Activity, Admission};
 
 const LOOPBACK: &str = "127.0.0.1";
+const MAX_CONCURRENT_PASSWORD_CHECKS: usize = 4;
 
 // Nothing otherwise bounds how long a caller may take to finish a handshake or send a request
 // line, and these listeners are open to the world: a connection opened and left unfinished is
@@ -42,10 +45,40 @@ pub struct Route {
     pub host_port: HostPort,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PolicyError {
+    #[error(transparent)]
+    Basic(#[from] super::basic::PolicyError),
+    #[error(transparent)]
+    Jwt(#[from] super::jwt::PolicyError),
+}
+
+#[derive(Clone)]
+enum Verifier {
+    Public,
+    Basic(Arc<BasicVerifier>),
+    Jwt(Arc<JwtVerifier>),
+    Invalid,
+}
+
+impl Verifier {
+    fn compile(access: &AccessPolicy) -> Result<Self, PolicyError> {
+        Ok(match access {
+            AccessPolicy::Public => Self::Public,
+            AccessPolicy::Basic(policy) => Self::Basic(Arc::new(BasicVerifier::compile(policy)?)),
+            AccessPolicy::Jwt(policy) => Self::Jwt(Arc::new(JwtVerifier::compile(policy)?)),
+        })
+    }
+}
+
+pub(crate) fn validate_access(access: &AccessPolicy) -> Result<(), PolicyError> {
+    Verifier::compile(access).map(drop)
+}
+
 #[derive(Clone, Default)]
 pub struct RouteTable {
     by_hostname: BTreeMap<String, Route>,
-    verifiers: BTreeMap<AppId, Result<Arc<JwtVerifier>, PolicyError>>,
+    verifiers: BTreeMap<AppId, Verifier>,
 }
 
 impl RouteTable {
@@ -53,11 +86,9 @@ impl RouteTable {
         Self {
             verifiers: targets
                 .iter()
-                .filter_map(|target| match &target.access {
-                    AccessPolicy::Public => None,
-                    AccessPolicy::Jwt(policy) => {
-                        Some((target.app_id.clone(), JwtVerifier::compile(policy).map(Arc::new)))
-                    }
+                .map(|target| {
+                    let verifier = Verifier::compile(&target.access).unwrap_or(Verifier::Invalid);
+                    (target.app_id.clone(), verifier)
                 })
                 .collect(),
             by_hostname: targets
@@ -126,6 +157,7 @@ pub struct Router {
     pub(super) metrics: Arc<HostMetrics>,
     http_log: Option<Arc<HttpRequestLog>>,
     concurrency: Option<super::concurrency::ConcurrencyLimiter>,
+    password_checks: Arc<Semaphore>,
     jwks: JwksCache,
     jwks_changed: tokio::sync::Notify,
 }
@@ -146,6 +178,7 @@ impl Router {
             jwks: JwksCache::default(),
             jwks_changed: tokio::sync::Notify::new(),
             concurrency: limits.map(super::concurrency::ConcurrencyLimiter::new),
+            password_checks: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSWORD_CHECKS)),
             routes: RwLock::new(Arc::new(RouteTable::default())),
             upstreams: Upstreams::default(),
             activity: Activity::default(),
@@ -157,9 +190,9 @@ impl Router {
     pub async fn discard_http_log(&self, app_id: &AppId) {
         {
             let mut routes = self.routes.write().await;
-            Arc::make_mut(&mut *routes)
-                .by_hostname
-                .retain(|_, route| &route.app_id != app_id);
+            let table = Arc::make_mut(&mut *routes);
+            table.by_hostname.retain(|_, route| &route.app_id != app_id);
+            table.verifiers.remove(app_id);
             self.activity.forget_route(app_id);
         }
         if let Some(http_log) = &self.http_log {
@@ -167,13 +200,21 @@ impl Router {
         }
     }
 
-    pub async fn apply(&self, table: RouteTable) {
+    pub async fn apply(&self, mut table: RouteTable) {
         let apps = table.apps();
         self.upstreams.keep_only(&apps).await;
         if let Some(concurrency) = &self.concurrency {
             concurrency.keep_only(&apps);
         }
         let mut routes = self.routes.write().await;
+        for (app, next) in &mut table.verifiers {
+            if let (Verifier::Basic(next), Some(Verifier::Basic(current))) = (next, routes.verifiers.get(app))
+            {
+                if next.policy == current.policy {
+                    *next = current.clone();
+                }
+            }
+        }
         self.activity.keep_routes(
             &table
                 .by_hostname
@@ -204,7 +245,10 @@ impl Router {
                 .await
                 .verifiers
                 .values()
-                .filter_map(|verifier| verifier.as_ref().ok()?.jwks_url().map(str::to_owned))
+                .filter_map(|verifier| match verifier {
+                    Verifier::Jwt(jwt) => jwt.jwks_url().map(str::to_owned),
+                    _ => None,
+                })
                 .collect();
             self.jwks.refresh(&client, urls).await;
             tokio::select! {
@@ -293,6 +337,7 @@ impl Router {
             );
             return (response, Outcome::Redirected, None);
         }
+        let mut strip_authorization = false;
         let (route, disposition, logging) = loop {
             let routes = self.routes().await;
             let Some(route) = routes.route_for(&hostname) else {
@@ -305,12 +350,20 @@ impl Router {
                     None,
                 );
             };
-            let refusal = self
-                .access_refusal(routes.verifiers.get(&route.app_id), request.headers())
-                .await;
+            let access = routes.verifiers.get(&route.app_id).unwrap_or(&Verifier::Invalid);
+            // A suspended request can resume on a public route after the policy changes.
+            strip_authorization |= matches!(access, Verifier::Basic(_));
+            let refusal = self.access_refusal(access, request.headers()).await;
             let current_routes = self.routes.read().await;
             if !Arc::ptr_eq(&routes, &current_routes) {
-                continue;
+                // A status refresh can republish the same routes faster than bcrypt finishes.
+                let unchanged = matches!(
+                    (access, current_routes.verifiers.get(&route.app_id)),
+                    (Verifier::Basic(checked), Some(Verifier::Basic(current))) if Arc::ptr_eq(checked, current)
+                );
+                if !unchanged || current_routes.by_hostname.get(&hostname) != Some(&route) {
+                    continue;
+                }
             }
 
             let disposition = if let Some((status, message)) = refusal {
@@ -349,7 +402,16 @@ impl Router {
             break (route, disposition, logging);
         };
         let (response, outcome) = match disposition {
-            Disposition::Refused(status, message) => (say(status, message), Outcome::Refused),
+            Disposition::Refused(status, message) => {
+                let mut response = say(status, message);
+                if status == StatusCode::UNAUTHORIZED {
+                    response.headers_mut().insert(
+                        WWW_AUTHENTICATE,
+                        HeaderValue::from_static(r#"Basic realm="nibrunner", charset="UTF-8""#),
+                    );
+                }
+                (response, Outcome::Refused)
+            }
             Disposition::Limited => {
                 let mut response = say(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -362,6 +424,9 @@ impl Router {
                 (response, Outcome::Refused)
             }
             Disposition::Forward(open) => {
+                if strip_authorization {
+                    request.headers_mut().remove(AUTHORIZATION);
+                }
                 note_the_hop(request.headers_mut(), arrival.peer, arrival.secure, &hostname);
                 let upstream = self.upstreams.to(&route.app_id).await;
                 let response = forward(&upstream, request, LOOPBACK, route.host_port.get(), true, open).await;
@@ -394,12 +459,26 @@ impl Router {
 
     async fn access_refusal(
         &self,
-        access: Option<&Result<Arc<JwtVerifier>, PolicyError>>,
+        access: &Verifier,
         headers: &hyper::HeaderMap,
     ) -> Option<(StatusCode, &'static str)> {
-        let verifier = match access? {
-            Ok(verifier) => verifier,
-            Err(_) => {
+        let verifier = match access {
+            Verifier::Public => return None,
+            Verifier::Basic(basic) => {
+                return match basic.permits(headers, &self.password_checks).await {
+                    Ok(true) => None,
+                    Ok(false) => Some((
+                        StatusCode::UNAUTHORIZED,
+                        "A valid username and password are required.\n",
+                    )),
+                    Err(()) => Some((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Password verification is unavailable.\n",
+                    )),
+                };
+            }
+            Verifier::Jwt(jwt) => jwt,
+            Verifier::Invalid => {
                 return Some((
                     StatusCode::SERVICE_UNAVAILABLE,
                     "This app's access policy is invalid.\n",
@@ -787,6 +866,111 @@ mod tests {
         let answered = asked(port, "GET / HTTP/1.0\r\nHost: App-1.Apps.Example.Com\r\n\r\n").await;
         assert!(answered.starts_with("HTTP/1.0 200 "), "{answered}");
         assert!(answered.ends_with("served by the tenant\n"), "{answered}");
+    }
+
+    #[tokio::test]
+    async fn basic_access_challenges_every_alias_before_admission_and_keeps_credentials_out_of_the_guest() {
+        use crate::test_support::basic::{authorization, policy, FIRST};
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut record = app_at(
+            "app-1",
+            HostPort::new(upstream.local_addr().unwrap().port()).unwrap(),
+        );
+        record.access = policy(FIRST);
+        record.hostnames.push(AppHostname {
+            hostname: Hostname::parse("custom.example.com").unwrap(),
+            kind: AppHostnameKind::Custom,
+        });
+        let router = Router::new(Arc::new(HostMetrics::new()), None);
+        let lease = router.prepare_suspension(&record.app_id).unwrap();
+        router
+            .apply(RouteTable::from_targets(&renderable_routes(&[record])))
+            .await;
+        let proxy = serving(router.clone()).await;
+        let valid = authorization("alice:test:one");
+        for hostname in ["app-1.apps.example.com", "custom.example.com"] {
+            for header in [
+                String::new(),
+                "Authorization: Basic !!!\r\n".into(),
+                format!("Authorization: {valid}\r\nAuthorization: {valid}\r\n"),
+                format!("Authorization: {}\r\n", authorization("bob:test:one")),
+                format!("Authorization: {}\r\n", authorization("alice:")),
+                format!("Authorization: {}\r\n", authorization("alice:test:one\0")),
+                format!(
+                    "Authorization: {}\r\n",
+                    authorization(&format!("alice:{}", "a".repeat(73)))
+                ),
+                "Connection: Upgrade\r\nUpgrade: websocket\r\n".into(),
+            ] {
+                let answer = asked(
+                    proxy,
+                    &format!("GET / HTTP/1.1\r\nHost: {hostname}\r\n{header}\r\n"),
+                )
+                .await;
+                assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+                assert!(answer.contains("www-authenticate: Basic realm=\"nibrunner\", charset=\"UTF-8\"\r\n"));
+            }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(20), upstream.accept())
+            .await
+            .is_err());
+        drop(lease);
+        let guest = tokio::spawn(async move {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let service = service_fn(|request: Request<Incoming>| async move {
+                assert!(!request.headers().contains_key(AUTHORIZATION));
+                Ok::<_, std::convert::Infallible>(say(StatusCode::OK, "from the guest\n"))
+            });
+            http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        });
+        let valid = valid.replace("Basic ", "bAsIc  ");
+        let request = format!("GET / HTTP/1.0\r\nHost: custom.example.com\r\nAuthorization: {valid}\r\n\r\n");
+        assert!(asked(proxy, &request).await.ends_with("from the guest\n"));
+        guest.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn basic_credentials_are_scoped_to_one_app_and_the_current_password_hash() {
+        use crate::test_support::basic::{authorization, policy, FIRST, SECOND};
+
+        let upstream = answering_with(StatusCode::OK).await;
+        let mut targets = renderable_routes(&[app_at("app-1", upstream), app_at("app-2", upstream)]);
+        targets[0].access = policy(FIRST);
+        targets[1].access = policy(SECOND);
+        let router = Router::new(Arc::new(HostMetrics::new()), None);
+        router.apply(RouteTable::from_targets(&targets)).await;
+        let proxy = serving(router.clone()).await;
+        let request = |app: &str, password: &str| {
+            format!(
+                "GET / HTTP/1.0\r\nHost: {app}.apps.example.com\r\nAuthorization: {}\r\n\r\n",
+                authorization(&format!("alice:{password}"))
+            )
+        };
+        let first = request("app-1", "test:one");
+        assert!(asked(proxy, &first).await.starts_with("HTTP/1.0 200 "));
+        router.apply(RouteTable::from_targets(&targets)).await;
+        let slots = router
+            .password_checks
+            .try_acquire_many(MAX_CONCURRENT_PASSWORD_CHECKS as u32)
+            .unwrap();
+        assert!(asked(proxy, &first).await.starts_with("HTTP/1.0 200 "));
+        let other = request("app-2", "test:one");
+        assert!(asked(proxy, &other).await.starts_with("HTTP/1.0 503 "));
+        drop(slots);
+        assert!(asked(proxy, &other).await.starts_with("HTTP/1.0 401 "));
+        targets[0].access = policy(SECOND);
+        router.apply(RouteTable::from_targets(&targets)).await;
+        assert!(asked(proxy, &first).await.starts_with("HTTP/1.0 401 "));
+        assert!(asked(proxy, &request("app-1", "test:two"))
+            .await
+            .starts_with("HTTP/1.0 200 "));
+        targets[0].access = policy("invalid");
+        router.apply(RouteTable::from_targets(&targets)).await;
+        assert!(asked(proxy, &first).await.starts_with("HTTP/1.0 503 "));
     }
 
     #[tokio::test]

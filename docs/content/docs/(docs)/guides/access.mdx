@@ -1,18 +1,63 @@
 ---
 title: Access policies
-description: Require a signed JWT before an HTTP request can reach or wake an app.
+description: Require HTTP Basic authentication or a signed JWT before a request can reach or wake an app.
 ---
 
-For a Cloudflare setup, follow the [Cloudflare Access guide](/docs/guides/cloudflare-access).
-
-Every instance must declare [`access`](/docs/reference/desired#desiredinstance-access). For a
-public app:
+Every instance must declare [`access`](/docs/reference/desired#desiredinstance-access).
+The proxy checks requests on all platform and custom hostnames, including WebSocket handshakes.
+Rejected requests never reach or wake the app. For a public app:
 
 ```json
 "access": { "kind": "public" }
 ```
 
-To require a signed JWT:
+## Require a username and password
+
+1. Run Apache `htpasswd` and enter a unique password at the prompt:
+
+```sh
+htpasswd -nBC 10 alice
+```
+
+2. Set `access` on the instance in `desired.json`. Replace the placeholder with everything
+   after `alice:` in the output.
+
+```json
+"access": {
+  "kind": "basic",
+  "username": "alice",
+  "passwordHash": "<bcrypt hash>"
+}
+```
+
+3. Open the app over [HTTPS](/docs/guides/https) or let `curl` prompt for the password:
+
+```sh
+curl --user alice https://app.example.com/
+```
+
+| Setting | Meaning |
+| --- | --- |
+| [`username`](/docs/reference/desired#basic-username) | One nonblank, case-sensitive username per app, up to 255 UTF-8 bytes. Colons and control characters are reserved. |
+| [`passwordHash`](/docs/reference/desired#basic-passwordHash) | A bcrypt hash (`$2y$` or `$2b$`) with cost 10 through 12. Use a password of 1–72 UTF-8 bytes without control characters. |
+
+Missing or incorrect credentials receive `401` with a `WWW-Authenticate: Basic` challenge.
+Browsers use this challenge to prompt for credentials. The proxy removes `Authorization`
+before forwarding the request. To rotate the password, generate a new hash and replace
+`passwordHash`.
+
+The proxy runs up to four bcrypt checks at a time. When all four are busy, a request
+that needs another check receives `503`. Repeated requests with the same verified
+credentials can still pass. Changing the username or hash clears that app’s cached result.
+
+<Callout title="Use HTTPS">
+  Basic authentication sends a reusable password on every request. Base64 provides no
+  encryption. Use TLS and keep the password out of `desired.json`.
+</Callout>
+
+## Require a signed JWT
+
+For a Cloudflare setup, follow the [Cloudflare Access guide](/docs/guides/cloudflare-access).
 
 1. Configure your identity service or access proxy to issue signed JWTs for the app's audience.
 2. Add [`access`](/docs/reference/desired#desiredinstance-access) to the instance in `desired.json`:
@@ -38,8 +83,7 @@ To require a signed JWT:
 | [`audiences`](/docs/reference/desired#jwt-audiences) | At least one of these values must match the token's `aud` claim. |
 | [`publicKeys`](/docs/reference/desired#jwt-publicKeys) | One to eight PEM public keys, or `{ "url": "https://…" }` for a JWKS endpoint. |
 
-The policy covers every platform and custom hostname of the app. A missing or invalid token
-receives `403` before the guest is contacted, so a rejected request cannot wake a sleeping app.
+A missing or invalid token receives `403`.
 Tokens must contain `iss`, `aud` and an unexpired `exp`. A supplied `nbf` must have passed.
 
 The issuer decides who receives tokens for the app. Your access proxy or client handles login
@@ -73,7 +117,7 @@ not affect the configured endpoint. The cache is held in memory and is fetched a
 
 Edit `access` in desired state to change the policy. The host applies the change to new requests
 without replacing the deployment or restarting the guest. Set `"access": { "kind": "public" }`
-to allow requests without a token. Policy changes do not close connections that have already
+to allow requests without credentials. Policy changes do not close connections that have already
 upgraded to WebSockets.
 
 The host keeps the policy across daemon restarts. A malformed policy refuses the new desired
@@ -82,6 +126,10 @@ old and new public keys together, switch the issuer to the new signing key, then
 public key when its tokens no longer need to be accepted.
 
 ## Upgrade existing documents
+
+Upgrade the host before publishing `basic` policies. Before downgrading to a version
+without Basic authentication, change those policies to a supported kind and wait for
+the host to apply the change.
 
 Before upgrading, replace private JWKS URLs with a public HTTPS key endpoint or supply the issuer’s
 public keys as PEMs. Hosts that previously used an outbound proxy need direct access to the endpoint.
@@ -100,5 +148,5 @@ Incompatible persisted records are not loaded.
 
 <Callout title="HTTP only">
   Access policies protect the [hostname proxy](/docs/guides/https). Explicitly exposed
-  [raw ports](/docs/guides/raw-ports) carry traffic without JWT verification.
+  [raw ports](/docs/guides/raw-ports) bypass access policies.
 </Callout>

@@ -152,16 +152,16 @@ mod tests {
             record.state = InstanceState::Idle;
         });
         let public = record_of("app-2", InstanceState::Running);
+        let mut basic = record_of("app-3", InstanceState::Idle);
+        basic.access = crate::test_support::basic::policy(crate::test_support::basic::FIRST);
+        let records = vec![protected, public, basic];
         let before = SqliteInstances::new(pool.clone());
-        before
-            .replace_all(&[protected.clone(), public.clone()])
-            .await
-            .unwrap();
+        before.replace_all(&records).await.unwrap();
         pool.close().await;
 
         let pool = crate::domain::store::open(&path).await.unwrap();
         let after = SqliteInstances::new(pool);
-        assert_eq!(after.all().await.unwrap(), vec![protected, public]);
+        assert_eq!(after.all().await.unwrap(), records);
     }
 
     #[tokio::test]

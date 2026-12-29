@@ -221,12 +221,13 @@ impl DetachedHttpProxy {
             .as_ref()
             .expect("a successful launch installs the current worker");
         HttpWorkerClient::new(path).apply(routes.clone()).await?;
-        // A draining worker may predate public-only DNS enforcement. Withdraw remote-key routes
-        // there before it receives a tenant URL; already forwarded requests can still finish.
+        // A draining worker may predate Basic auth or public-only DNS enforcement. Sending
+        // an unknown policy would leave its entire previous route table in effect.
         let mut draining_routes = routes;
-        draining_routes.retain(|route| {
-            !matches!(&route.access, protocol::AccessPolicy::Jwt(jwt)
-            if matches!(jwt.public_keys, protocol::JwtPublicKeys::Jwks { .. }))
+        draining_routes.retain(|route| match &route.access {
+            protocol::AccessPolicy::Public => true,
+            protocol::AccessPolicy::Basic(_) => false,
+            protocol::AccessPolicy::Jwt(jwt) => matches!(jwt.public_keys, protocol::JwtPublicKeys::Pem(_)),
         });
         for (previous, worker) in workers {
             if &previous != path {

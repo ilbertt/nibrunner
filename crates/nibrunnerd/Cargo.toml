@@ -42,6 +42,8 @@ path = "tests/guest/main.rs"
 
 [dependencies]
 base64.workspace = true
+bcrypt = "0.19.3"
+ring = "0.17"
 clap = { version = "4", features = ["derive"] }
 protocol.workspace = true
 oci-image.workspace = true

@@ -70,6 +70,35 @@
         {
           "type": "object",
           "properties": {
+            "kind": {
+              "type": "string",
+              "const": "basic"
+            },
+            "passwordHash": {
+              "description": "A bcrypt hash with cost 10 through 12.",
+              "type": "string",
+              "maxLength": 60,
+              "minLength": 60,
+              "pattern": "^\\$2[by]\\$1[012]\\$[./A-Za-z0-9]{53}$"
+            },
+            "username": {
+              "description": "A nonblank username of up to 255 UTF-8 bytes without colons or control characters.",
+              "type": "string",
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[^:\\u0000-\\u001f\\u007f-\\u009f]+$"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "username",
+            "passwordHash"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "audiences": {
               "type": "array",
               "items": {

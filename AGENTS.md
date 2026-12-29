@@ -63,7 +63,9 @@ Rust workspace (`crates/*`) with the docs site under `docs/`.
 - JWKS keys refresh outside the HTTP request path, with bounded fetches and cache lifetimes.
   Only the configured HTTPS endpoint supplies keys; JWT headers cannot choose a key URL.
 - Desired instances and persisted instance records declare a required tagged `AccessPolicy`
-  (`Public` or `Jwt`). Do not add defaults or nullable compatibility forms for `access`.
+  (`Public`, `Basic` or `Jwt`). Do not add defaults or nullable compatibility forms for `access`.
+- Basic access stores only a bcrypt password hash. Bound password verification off the async
+  runtime and remove the Basic credentials before forwarding requests to the guest.
 - rustfmt: `max_width = 110`, imports and modules reordered. Do not fight it.
 - A proper noun in a doc comment that clippy takes for an identifier goes in `clippy.toml`'s
   `doc-valid-idents`, not in backticks.
