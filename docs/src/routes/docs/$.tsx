@@ -22,6 +22,8 @@ const moved: Record<string, string> = {
   'quick-start': 'getting-started/installation',
   config: 'reference/config',
   'desired-state': 'getting-started/deploy-an-app',
+  'guides/access': 'guides/access/jwt',
+  'guides/cloudflare-access': 'guides/access/jwt/cloudflare-access',
   'guides/dockerfile': 'guides/layers',
   reference: 'reference/config',
   'reference/desired-state': 'reference/desired',

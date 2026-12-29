@@ -58,6 +58,53 @@ async fn a_vmm_memory_fault_recovers_even_when_the_app_allows_no_restarts() {
 const BUSYBOX_INDEX: &str = "5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092";
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rotating_a_basic_password_keeps_the_vm_and_only_the_new_password_can_wake_it() {
+    use nibrunnerd::adapters::vm::process::VmProcesses;
+    use nibrunnerd::test_support::basic::{authorization, policy, FIRST, SECOND};
+
+    let Some(host) = crate::host().await else {
+        return;
+    };
+    let mut app = host.tenant(1).on_request(60_000).edited(|instance| {
+        instance.access = policy(FIRST);
+    });
+    host.deploy(std::slice::from_ref(&app)).await;
+    host.until_state(&app.app_id, InstanceState::Running).await;
+    let processes = VmProcesses::new(host.host.config.runtime_dir.clone());
+    let before = processes.read_record(&app.app_id).unwrap().pid;
+    let first = authorization("alice:test:one");
+    let old = [("Authorization", first.as_str())];
+    until_http_status(&host, &app.hostname, &old, 200).await;
+
+    app.instance.access = policy(SECOND);
+    host.deploy(std::slice::from_ref(&app)).await;
+    until_http_status(&host, &app.hostname, &old, 401).await;
+    assert_eq!(processes.read_record(&app.app_id).unwrap().pid, before);
+    host.let_sleep(&app).await;
+    for headers in [&[][..], old.as_slice()] {
+        let response = host
+            .get_at_with_headers(host.proxy_address(), &app.hostname, "/", headers)
+            .await
+            .unwrap();
+        assert_eq!(response.status, 401);
+        assert_eq!(
+            host.instance(&app.app_id).await.unwrap().state,
+            InstanceState::Idle
+        );
+    }
+
+    let second = authorization("alice:test:two");
+    let new = [("Authorization", second.as_str())];
+    let response = host
+        .get_at_with_headers(host.proxy_address(), &app.hostname, "/", &new)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    host.until_state(&app.app_id, InstanceState::Running).await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn jwt_policy_updates_keep_the_vm_and_denied_requests_never_wake_it() {
     use nibrunnerd::adapters::vm::process::VmProcesses;
     use nibrunnerd::test_support::jwt::JwtAlgorithm;

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use protocol::{AccessPolicy, AppId, DesiredInstance, HostDesiredState, Sha256Digest};
+use protocol::{AppId, DesiredInstance, HostDesiredState, Sha256Digest};
 
 use crate::json_store::{parse_json, read_bytes, StoreError};
 
@@ -47,14 +47,12 @@ pub fn read_desired_state(path: &Path) -> Result<Option<AcceptedDocument>, Desir
             reason: error.to_string(),
         })?;
     for instance in &desired.instances {
-        if let AccessPolicy::Jwt(policy) = &instance.access {
-            crate::adapters::proxy::jwt::JwtVerifier::compile(policy).map_err(|error| {
-                DesiredStateError::Malformed {
-                    path: path.display().to_string(),
-                    reason: format!("{}: {error}", instance.app_id),
-                }
-            })?;
-        }
+        crate::adapters::proxy::router::validate_access(&instance.access).map_err(|error| {
+            DesiredStateError::Malformed {
+                path: path.display().to_string(),
+                reason: format!("{}: {error}", instance.app_id),
+            }
+        })?;
     }
     Ok(Some(AcceptedDocument {
         desired,
@@ -274,6 +272,7 @@ mod linux {
 mod tests {
     use super::*;
     use crate::test_support::{desired_instance, desired_state, write_desired_state};
+    use protocol::AccessPolicy;
 
     #[test]
     fn a_file_that_is_not_there_yet_is_the_ordinary_state_of_a_fresh_host() {
@@ -366,6 +365,50 @@ mod tests {
         desired.instances[0].access = AccessPolicy::Jwt(crate::test_support::jwt::ed25519_policy());
         assert_eq!(cache.changes_in(&desired), Changes::default());
         assert!(cache.accept(desired));
+    }
+
+    #[test]
+    fn basic_access_requires_a_valid_username_and_bounded_bcrypt_hash_without_logging_either() {
+        use crate::test_support::basic::{policy, FIRST};
+        use protocol::SecretString;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("desired.json");
+        let mut desired = desired_state(|state| {
+            state.instances = vec![desired_instance(|instance| instance.access = policy(FIRST))];
+        });
+        write_desired_state(&path, &desired);
+        assert_eq!(read_desired_state(&path).unwrap().unwrap().desired, desired);
+        let debug = format!("{:?}", desired.instances[0].access);
+        assert!(!debug.contains(FIRST) && !debug.contains("alice"));
+
+        for username in ["", " ", "name:part", "user\n", &"a".repeat(256)] {
+            desired.instances[0].access = AccessPolicy::Basic(protocol::BasicAccessPolicy {
+                username: SecretString::parse(username).unwrap(),
+                password_hash: SecretString::parse(FIRST).unwrap(),
+            });
+            write_desired_state(&path, &desired);
+            assert!(read_desired_state(&path)
+                .unwrap_err()
+                .message()
+                .contains("username"));
+        }
+        for hash in [
+            "plaintext".to_owned(),
+            FIRST.replace("$10$", "$09$"),
+            FIRST.replace("$10$", "$31$"),
+            FIRST.replace("$2y$", "$2x$"),
+            FIRST.replace('.', "!"),
+        ] {
+            desired.instances[0].access = policy(&hash);
+            write_desired_state(&path, &desired);
+            let error = read_desired_state(&path).unwrap_err().message();
+            assert!(
+                error.contains("app-1") && error.contains("passwordHash"),
+                "{error}"
+            );
+            assert!(!error.contains(&hash) && !error.contains("alice"));
+        }
     }
 
     #[test]

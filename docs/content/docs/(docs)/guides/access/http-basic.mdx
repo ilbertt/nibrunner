@@ -1,0 +1,74 @@
+---
+title: HTTP Basic
+description: Protect an app with one username and password, checked by the HTTP proxy.
+---
+
+The policy covers every platform and custom hostname, including WebSocket handshakes.
+Rejected requests never reach or wake the app.
+
+<Callout title="Use HTTPS">
+  Basic authentication sends a reusable password on every request. Base64 provides no
+  encryption. Set up [HTTPS](/docs/guides/https) before sharing credentials.
+</Callout>
+
+## Set a username and password
+
+1. Run Apache `htpasswd` and enter a unique password at the prompt:
+
+```sh
+htpasswd -nBC 10 alice
+```
+
+2. Set [`access`](/docs/reference/desired#desiredinstance-access) on the instance in
+   `desired.json`. Replace the placeholder with everything after `alice:` in the output.
+   Keep the plaintext password out of the file.
+
+```json
+"access": {
+  "kind": "basic",
+  "username": "alice",
+  "passwordHash": "<bcrypt hash>"
+}
+```
+
+| Setting | Meaning |
+| --- | --- |
+| [`username`](/docs/reference/desired#basic-username) | A nonblank, case-sensitive username of up to 255 UTF-8 bytes. Colons and control characters are reserved. |
+| [`passwordHash`](/docs/reference/desired#basic-passwordHash) | A bcrypt hash (`$2y$` or `$2b$`) with cost 10 through 12. Use a password of 1–72 UTF-8 bytes without control characters. |
+
+## Check access
+
+Open the app in a browser or let `curl` prompt for the password:
+
+```sh
+curl --user alice https://app.example.com/
+```
+
+Missing or incorrect credentials receive `401` with a `WWW-Authenticate: Basic` challenge.
+Browsers use this challenge to prompt for credentials. The proxy removes `Authorization`
+before forwarding the request.
+
+The proxy runs up to four bcrypt checks at a time. When all four are busy, a request
+that needs another check receives `503`. Repeated requests with the same verified
+credentials can still pass.
+
+## Rotate or remove the password
+
+To rotate the password, run `htpasswd` again and replace `passwordHash`. Changing the
+username or hash clears the app’s cached result. To make the app public, set:
+
+```json
+"access": { "kind": "public" }
+```
+
+The host applies changes to new requests without restarting the guest or closing existing
+WebSockets. The policy survives daemon restarts. If the host rejects a malformed policy,
+the last accepted document stays in effect.
+
+Upgrade the host before publishing `basic` policies. Before downgrading to a version
+without Basic authentication, change those policies to a supported kind and wait for
+the host to apply the change.
+
+<Callout title="HTTP only">
+  Explicitly exposed [raw ports](/docs/guides/raw-ports) bypass access policies.
+</Callout>

@@ -1,18 +1,13 @@
 ---
-title: Access policies
-description: Require a signed JWT before an HTTP request can reach or wake an app.
+title: JWT
+description: Require a signed JSON Web Token before an HTTP request can reach or wake an app.
 ---
 
-For a Cloudflare setup, follow the [Cloudflare Access guide](/docs/guides/cloudflare-access).
+Your identity service handles login and issues tokens. nibrunner verifies each request
+on every platform and custom hostname, including WebSocket handshakes. For a Cloudflare
+setup, follow the [Cloudflare Access guide](/docs/guides/access/jwt/cloudflare-access).
 
-Every instance must declare [`access`](/docs/reference/desired#desiredinstance-access). For a
-public app:
-
-```json
-"access": { "kind": "public" }
-```
-
-To require a signed JWT:
+## Require a signed JWT
 
 1. Configure your identity service or access proxy to issue signed JWTs for the app's audience.
 2. Add [`access`](/docs/reference/desired#desiredinstance-access) to the instance in `desired.json`:
@@ -38,13 +33,8 @@ To require a signed JWT:
 | [`audiences`](/docs/reference/desired#jwt-audiences) | At least one of these values must match the token's `aud` claim. |
 | [`publicKeys`](/docs/reference/desired#jwt-publicKeys) | One to eight PEM public keys, or `{ "url": "https://…" }` for a JWKS endpoint. |
 
-The policy covers every platform and custom hostname of the app. A missing or invalid token
-receives `403` before the guest is contacted, so a rejected request cannot wake a sleeping app.
+A missing or invalid token receives `403` without contacting or waking the app.
 Tokens must contain `iss`, `aud` and an unexpired `exp`. A supplied `nbf` must have passed.
-
-The issuer decides who receives tokens for the app. Your access proxy or client handles login
-and supplies the configured header. nibrunner verifies the token on each HTTP request, including
-the request that opens a WebSocket connection.
 
 ## Use a JWKS endpoint
 
@@ -54,8 +44,8 @@ To follow the issuer's signing-key rotation, replace the PEM array with its HTTP
 "publicKeys": { "url": "https://identity.example.com/.well-known/jwks.json" }
 ```
 
-Tokens must include a `kid`
-that matches a signing key in the fetched set. A missing or unknown `kid` receives `403`.
+Tokens must include a `kid` that matches a signing key in the fetched set. A missing or
+unknown `kid` receives `403`.
 
 The host fetches keys in the background when the endpoint is configured, then every five minutes.
 Failed fetches retry every 30 seconds. Previously fetched keys remain usable for at most 15
@@ -73,7 +63,7 @@ not affect the configured endpoint. The cache is held in memory and is fetched a
 
 Edit `access` in desired state to change the policy. The host applies the change to new requests
 without replacing the deployment or restarting the guest. Set `"access": { "kind": "public" }`
-to allow requests without a token. Policy changes do not close connections that have already
+to allow requests without credentials. Policy changes do not close connections that have already
 upgraded to WebSockets.
 
 The host keeps the policy across daemon restarts. A malformed policy refuses the new desired
@@ -100,5 +90,5 @@ Incompatible persisted records are not loaded.
 
 <Callout title="HTTP only">
   Access policies protect the [hostname proxy](/docs/guides/https). Explicitly exposed
-  [raw ports](/docs/guides/raw-ports) carry traffic without JWT verification.
+  [raw ports](/docs/guides/raw-ports) bypass access policies.
 </Callout>

@@ -499,7 +499,7 @@ fn a_desired_state_round_trips_with_its_wire_names() {
 }
 
 #[test]
-fn access_is_required_and_round_trips_as_public_or_jwt() {
+fn access_is_required_and_round_trips_as_public_basic_or_jwt() {
     let public: DesiredInstance = serde_json::from_value(instance_json()).unwrap();
     assert_eq!(public.access, AccessPolicy::Public);
     assert_eq!(
@@ -522,13 +522,22 @@ fn access_is_required_and_round_trips_as_public_or_jwt() {
         "publicKeys": ["a PEM public key"]
     });
     let mut document = desired_json();
-    document["instances"][0]["access"] = policy.clone();
-    let parsed: HostDesiredState = serde_json::from_value(document.clone()).unwrap();
-    assert_eq!(
-        serde_json::to_value(parsed).unwrap()["instances"][0]["access"],
-        policy
-    );
-    assert!(validator.is_valid(&document));
+    let basic = serde_json::json!({
+        "kind": "basic",
+        "username": "alice",
+        "passwordHash": "$2y$10$SfrFnA7R0Y3Rgw4QaiQMq.BtlgU77BVrX06HoGLF9aoSSDlnj/IV2"
+    });
+    for access in [&basic, &policy] {
+        document["instances"][0]["access"] = access.clone();
+        let parsed: HostDesiredState = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(
+            &serde_json::to_value(parsed).unwrap()["instances"][0]["access"],
+            access
+        );
+        assert!(validator.is_valid(&document));
+    }
+    let mut with_password = basic;
+    with_password["password"] = "plaintext".into();
     let mut untagged = policy.clone();
     untagged.as_object_mut().unwrap().remove("kind");
     for invalid in [
@@ -537,6 +546,9 @@ fn access_is_required_and_round_trips_as_public_or_jwt() {
         serde_json::json!({}),
         serde_json::json!({ "kind": "unknown" }),
         serde_json::json!({ "kind": "jwt" }),
+        serde_json::json!({ "kind": "basic", "username": "alice" }),
+        serde_json::json!({ "kind": "basic", "passwordHash": "hash" }),
+        with_password,
         untagged,
     ] {
         document["instances"][0]["access"] = invalid;
