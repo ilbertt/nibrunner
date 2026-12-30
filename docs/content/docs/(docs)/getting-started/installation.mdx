@@ -93,6 +93,11 @@ replacement while the old worker finishes responses already forwarded to running
 Requests waiting for an idle app, or still forwarded through its wake activator, depend on the
 daemon and can be interrupted by a restart.
 
+Workers from before `v2026.12.4` cannot reserve an app for sleep. After handoff, the daemon
+withdraws their routes before allowing idle sleep. Open streams keep their own apps awake.
+If the daemon cannot confirm which apps an old worker can still reach, it defers idle sleep
+and logs the worker socket and reason. It retries automatically.
+
 After updating `nibrunnerd`, run `nibrunnerd install`, then `nibrunnerd start`. Existing microVMs
 keep serving until stopped or redeployed. Redeploy apps to move their next boot into a jail.
 Waking a snapshot from a direct launch cold boots the app while preserving its volume.

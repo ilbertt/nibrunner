@@ -85,6 +85,10 @@ impl HttpWorkerClient {
                 last_completed_request_ms,
             })),
             Reply::SuspensionBusy => Ok(None),
+            Reply::Failed(message) if message == wire::INVALID_REQUEST => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the HTTP worker predates suspension leases",
+            )),
             Reply::Failed(message) => Err(io::Error::other(message)),
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
