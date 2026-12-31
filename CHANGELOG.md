@@ -1,5 +1,15 @@
 # Changelog
 
+## [2026.12.5] - 2026-12-30
+
+### Features
+
+- **proxy:** Support HTTP Basic authentication per app (#473)
+
+### Fixes
+
+- **proxy:** Allow idle sleep while legacy HTTP workers drain (#475)
+
 ## [2026.12.4] - 2026-12-28
 
 ### Features
